@@ -200,6 +200,27 @@ button:disabled {
   font-size: 13px;
 }
 
+.human-card {
+  display: grid;
+  gap: 10px;
+  border: 1px solid #fbbf24;
+  border-radius: 8px;
+  padding: 10px;
+  background: #fffbeb;
+  color: #78350f;
+}
+
+.human-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.human-actions button {
+  min-height: 36px;
+  padding: 0 12px;
+}
+
 .refs-preview {
   display: grid;
   gap: 4px;

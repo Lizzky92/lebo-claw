@@ -85,6 +85,9 @@ class AgentWebSocketClient:
                     self.core.execute_reserved_skill_call(message, self, start_time_perf)
                 )
                 task.add_done_callback(self._log_background_task_result)
+            elif message.get("type") == "human_response":
+                handled = self.core.handle_human_response(message)
+                print(f"[agent] human_response handled={handled} task_id={message.get('task_id')}")
             else:
                 print(f"[agent] unsupported message ignored: {message}")
 

@@ -52,6 +52,22 @@ async def send_skill_call(task_id: str, user_input: str) -> dict[str, Any]:
     return payload
 
 
+async def send_human_response(task_id: str, selected_option: str, user_note: str = "") -> dict[str, Any]:
+    if gateway_state.agent_ws is None:
+        raise RuntimeError("Windows Agent 未连接")
+
+    payload = {
+        "type": "human_response",
+        "task_id": task_id,
+        "selected_option": selected_option,
+        "user_note": user_note,
+        "resume_policy": "cancel" if selected_option == "cancel" else "from_resume_point",
+    }
+    await gateway_state.agent_ws.send_json(payload)
+    print(f"[gateway] forwarded human_response task_id={task_id} selected_option={selected_option}")
+    return payload
+
+
 async def handle_agent_message(message: dict[str, Any]) -> None:
     message_type = message.get("type")
 
@@ -109,6 +125,19 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
                 message=message.get("reason", "任务已触发熔断，等待人工确认"),
                 event=message,
             )
+        await broadcast_mobile(message)
+        return
+
+    if message_type == "human_confirmation_required":
+        task_id = message.get("task_id")
+        if task_id:
+            session_manager.update_task(
+                task_id,
+                "WAITING_HUMAN_CONFIRMATION",
+                message=message.get("message", "任务等待人工确认"),
+                event=message,
+            )
+        print(f"[gateway] human_confirmation_required: {json.dumps(message, ensure_ascii=False)}")
         await broadcast_mobile(message)
         return
 

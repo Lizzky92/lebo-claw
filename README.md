@@ -1,13 +1,13 @@
-# LEBO CLAW / 龙虾脑 Phase 3 MVP
+# LEBO CLAW / 龙虾脑 Phase 4 MVP
 
-LEBO CLAW / 龙虾脑 是一个跨屏 AI 电脑助手 Demo。Phase 3 在 Phase 1 通信闭环和 Phase 2 基础执行框架之上，新增 Playwright Browser Tools：手机网页端创建任务，后端按规则下发 Skill，Windows Agent 启动受控 Chromium，基于 `browser_snapshot` 生成 ref，并通过 WebSocket 实时回传 `step_update` 和 `task_complete`。
+LEBO CLAW / 龙虾脑 是一个跨屏 AI 电脑助手 Demo。Phase 4 在 Phase 1-3 通信闭环、基础执行框架和 Playwright Browser Tools 之上，新增 `Movie_Play_Skill`：手机网页端创建任务，后端按规则下发 Skill，Windows Agent 打开 B 站，使用 `browser_snapshot` / ref 主链路搜索热门电影预告片，点击第一个安全视频结果，并尝试播放验证。
 
 ## 架构说明
 
 - 手机网页端：输入任务、展示 Agent 状态、展示步骤、展示 `final_observation` 和 `error.code`。
 - 后端云端大脑：维护内存任务状态，通过简单规则分发 Skill，不接入 LLM。
 - Windows Agent：轻量无状态执行端，只接收 `skill_call`，执行确定性 Skill 和 Tool。
-- Tool 层：包含 Phase 2 系统工具，以及 Phase 3 Browser Tools；仍不包含桌面 UI 自动化、腾讯会议控制或 LLM。
+- Tool 层：包含 Phase 2 系统工具、Phase 3 Browser Tools，以及 Phase 4 `browser_try_play_video`；仍不包含桌面 UI 自动化、腾讯会议控制或 LLM。
 
 ## 目录结构
 
@@ -96,6 +96,16 @@ http://电脑局域网IP:8000
 - 基础 `browser_verify.py`：页面加载、URL 包含、标题存在验证。不实现 `verify_video_playing`。
 - 新增 `BrowserOpenSkill` 和 `BrowserSmokeTestSkill`。
 
+## Phase 4 新增能力
+
+- 新增 `Movie_Play_Skill`，只实现“搜索热门电影并播放相关视频”。
+- 后端规则分发可将“搜索一部热门电影并播放相关视频”“帮我播放热门电影预告片”路由到 `Movie_Play_Skill`。
+- `browser_try_play_video(snapshot_id, allow_muted_fallback=False)` 会先尝试点击播放按钮 ref，再执行受控 `video.play()` 并等待 Promise。
+- 播放验证会检查 main frame 和 child frames，跨 frame 探测异常会被捕获跳过。
+- `VIDEO_PLAY_FAILED_AUTOPLAY_BLOCKED` 映射为 `PERMISSION_DENIED`，会触发 `human_confirmation_required`，默认超时 300000ms。
+- `ToolResult` 继续统一使用 `status="success"` / `status="failed"`，不返回 Python 层 `ok` 字段。
+- B 站白名单包含 `www.bilibili.com`、`search.bilibili.com`、`m.bilibili.com`。
+
 ## 支持的手机端输入示例
 
 ```text
@@ -110,6 +120,7 @@ http://电脑局域网IP:8000
 打开哔哩哔哩并识别页面
 测试浏览器搜索
 搜索一部热门电影并播放相关视频
+帮我播放热门电影预告片
 加入腾讯会议，会议码1234
 创建一个腾讯会议
 随便输入一句话（应走 Dummy_Skill）
@@ -128,9 +139,40 @@ http://电脑局域网IP:8000
 9. 输入“查看电脑状态”，页面应展示基础系统状态，并显示 Agent 正在响应本次状态查询。
 10. 输入“打开哔哩哔哩并识别页面”，Chromium 应打开 B 站并返回 `snapshot_id`、`ref_count`、`refs_preview`。
 11. 输入“测试浏览器搜索”，应打开 B 站、找到搜索框 ref、输入“热门电影预告片”、按 Enter，并返回搜索结果页 snapshot；不会点击视频。
-12. 输入“搜索一部热门电影并播放相关视频”，页面应说明该能力将在 Phase 4 实现。
+12. 输入“搜索一部热门电影并播放相关视频”，Chromium 应打开 B 站、输入“热门电影预告片”、进入搜索结果页、点击第一个安全视频结果、进入视频页并尝试播放验证。
 13. 输入“加入腾讯会议，会议码1234”或“创建一个腾讯会议”，页面应说明该能力将在 Phase 6 实现。
 14. 随便输入一句话，应继续走 `Dummy_Skill` 并完成 Phase 1 风格模拟闭环。
+
+## Phase 4 验证
+
+启动命令沿用 Phase 3：
+
+```bash
+pip install -r requirements.txt
+python -m playwright install chromium
+uvicorn backend.app:app --host 0.0.0.0 --port 8000
+python agent/agent.py --gateway ws://127.0.0.1:8000/ws/agent
+```
+
+手机端或本机浏览器输入：
+
+```text
+搜索一部热门电影并播放相关视频
+```
+
+预期成功链路：
+
+```text
+打开 B 站 → 识别首页搜索框 → 输入热门电影预告片 → 触发搜索 → 识别搜索结果 → 点击第一个视频 → 识别视频页 → 尝试播放并验证
+```
+
+可接受的异常闭环：
+
+- 找不到搜索框：`SEARCH_BOX_NOT_FOUND` 映射为 `ELEMENT_NOT_FOUND`。
+- 找不到视频结果：`VIDEO_RESULT_NOT_FOUND` 映射为 `NO_SEARCH_RESULT`。
+- 自动播放被阻止：`VIDEO_PLAY_FAILED_AUTOPLAY_BLOCKED` 映射为 `PERMISSION_DENIED`，前端展示人工确认卡片。
+- 视频需要登录：`VIDEO_PLAY_FAILED_LOGIN_REQUIRED` 映射为 `LOGIN_REQUIRED`，前端展示人工确认卡片。
+- 视频页加载超时：`VIDEO_PAGE_LOAD_TIMEOUT` 映射为 `TIMEOUT`。
 
 ## 当前未实现能力
 
@@ -144,8 +186,6 @@ http://电脑局域网IP:8000
 - LLM 任务规划
 - 多 Agent 调度
 - 数据库持久化
-- Movie_Play_Skill
-- `verify_video_playing`
 - `browser_click_text` / `browser_type_text`
 
 ## Phase 3 浏览器验收
@@ -164,4 +204,4 @@ python -m playwright install chromium
 手机端输入：测试浏览器搜索
 ```
 
-Phase 3 不会播放视频，不会创建或加入腾讯会议。Phase 4 才会实现电影播放 Skill，Phase 6 才会实现腾讯会议 Skills。
+Phase 4 会尝试播放视频，但不会创建或加入腾讯会议。Phase 6 才会实现腾讯会议 Skills。

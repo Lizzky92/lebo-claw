@@ -38,14 +38,14 @@ class UnsupportedTargetSkill(BaseSkill):
 
     def _detail_for_target(self, target: str) -> str:
         if target == "movie_play":
-            return "当前阶段尚未实现 Movie_Play_Skill 和视频播放控制"
+            return "当前阶段已支持 Movie_Play_Skill；请使用电影播放类指令触发"
         if target == "meeting":
             return "当前阶段尚未实现真实腾讯会议控制"
         return "当前阶段尚未实现该目标场景"
 
     def _suggestion_for_target(self, target: str, planned_phase: str) -> str:
         if target == "movie_play":
-            return "请在 Phase 4 实现 Movie_Play_Skill 后再支持"
+            return "请尝试“搜索一部热门电影并播放相关视频”"
         if target == "meeting":
             return "请在 Phase 5 / Phase 6 实现 Desktop Tools 与 Meeting Skills 后再支持"
         return f"请在 {planned_phase} 实现对应 Tool 与 Skill 后再支持"

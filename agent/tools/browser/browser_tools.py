@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from tools.browser.browser_security import (
     current_url_error,
     validate_input_text,
@@ -88,11 +90,22 @@ async def browser_click_ref(ref: str, snapshot_id: str) -> ToolResult:
                 },
             )
 
-        await browser_ref.locator.click(timeout=5000)
+        popup_task = asyncio.create_task(page.wait_for_event("popup", timeout=1500))
+        try:
+            await browser_ref.locator.click(timeout=5000)
+            try:
+                popup_page = await popup_task
+                await popup_page.wait_for_load_state("domcontentloaded", timeout=5000)
+                browser_session.page = popup_page
+            except Exception:
+                pass
+        finally:
+            if not popup_task.done():
+                popup_task.cancel()
         return ToolResult(
             status="success",
             message="已点击 Browser ref",
-            data={"ref": ref, "snapshot_id": snapshot_id},
+            data={"ref": ref, "snapshot_id": snapshot_id, "url": browser_session.page.url if browser_session.page else None},
         )
     except Exception as exc:
         return ToolResult(

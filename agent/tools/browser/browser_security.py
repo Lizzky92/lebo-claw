@@ -7,6 +7,7 @@ ALLOWED_DOMAINS = {
     "www.bilibili.com",
     "bilibili.com",
     "search.bilibili.com",
+    "m.bilibili.com",
     "www.baidu.com",
     "baidu.com",
 }
@@ -91,4 +92,3 @@ def validate_input_text(text: str) -> dict[str, str] | None:
             f"请输入不超过 {MAX_INPUT_TEXT_LENGTH} 个字符的文本",
         )
     return None
-

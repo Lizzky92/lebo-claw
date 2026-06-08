@@ -20,6 +20,7 @@ class AgentCore:
         self.agent_version = "1.2.2"
         self.status = "idle"
         self.current_task_id: str | None = None
+        self._human_response_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.capabilities = {
             "skills": list_skill_names(),
             "tools": [
@@ -34,6 +35,7 @@ class AgentCore:
                 "browser_verify_page_loaded",
                 "browser_verify_url_contains",
                 "browser_verify_title_exists",
+                "browser_try_play_video",
             ],
             "max_steps_per_task": 20,
         }
@@ -69,6 +71,33 @@ class AgentCore:
         if self.current_task_id == task_id:
             self.status = "idle"
             self.current_task_id = None
+        waiter = self._human_response_waiters.pop(task_id, None)
+        if waiter is not None and not waiter.done():
+            waiter.cancel()
+
+    async def wait_for_human_response(self, task_id: str, timeout_seconds: float = 300) -> dict[str, Any] | None:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._human_response_waiters[task_id] = future
+        self.status = "waiting_human_confirmation"
+        try:
+            return await asyncio.wait_for(future, timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self._human_response_waiters.pop(task_id, None)
+            if self.current_task_id == task_id:
+                self.status = "executing"
+
+    def handle_human_response(self, message: dict[str, Any]) -> bool:
+        task_id = message.get("task_id")
+        if not task_id:
+            return False
+        waiter = self._human_response_waiters.get(task_id)
+        if waiter is None or waiter.done():
+            return False
+        waiter.set_result(message)
+        return True
 
     async def reject_busy(self, message: dict[str, Any], websocket_client: Any) -> None:
         task_id = message.get("task_id") or ""

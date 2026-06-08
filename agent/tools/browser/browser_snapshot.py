@@ -256,6 +256,7 @@ def _build_refs(
             editable=bool(candidate.get("editable")),
             element_type=candidate.get("tag"),
             is_password=detect_is_password(candidate),
+            href=candidate.get("href"),
         )
         session.ref_store.add_ref(browser_ref)
         refs_preview.append(browser_ref.preview())
@@ -281,6 +282,7 @@ def _build_refs(
             editable=acc_node.get("role") in {"searchbox", "textbox"},
             element_type=None,
             is_password=False,
+            href=None,
         )
         session.ref_store.add_ref(browser_ref)
         refs_preview.append(browser_ref.preview())

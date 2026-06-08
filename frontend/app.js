@@ -45,6 +45,17 @@ function appendTimeline(message, kind = 'info', details = {}) {
     content.appendChild(error);
   }
 
+  if (details.internalCode) {
+    const internal = document.createElement('code');
+    internal.className = 'error-code';
+    internal.textContent = `internal_code=${details.internalCode}`;
+    content.appendChild(internal);
+  }
+
+  if (details.humanConfirmation) {
+    content.appendChild(buildHumanConfirmationCard(details.humanConfirmation));
+  }
+
   if (details.observation) {
     const browserSummary = buildBrowserSummary(details.observation);
     if (browserSummary) {
@@ -59,6 +70,51 @@ function appendTimeline(message, kind = 'info', details = {}) {
   item.appendChild(time);
   item.appendChild(content);
   timeline.prepend(item);
+}
+
+function buildHumanConfirmationCard(message) {
+  const card = document.createElement('div');
+  card.className = 'human-card';
+
+  const title = document.createElement('strong');
+  title.textContent = message.message || '任务需要人工确认';
+  card.appendChild(title);
+
+  const context = document.createElement('pre');
+  context.textContent = JSON.stringify(message.pause_context || {}, null, 2);
+  card.appendChild(context);
+
+  const actions = document.createElement('div');
+  actions.className = 'human-actions';
+  (message.options || []).forEach((option) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = option.label || option.id;
+    button.addEventListener('click', () => sendHumanResponse(message.task_id, option.id));
+    actions.appendChild(button);
+  });
+  card.appendChild(actions);
+  return card;
+}
+
+async function sendHumanResponse(taskId, selectedOption) {
+  try {
+    const response = await fetch('/api/human_response', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        task_id: taskId,
+        selected_option: selectedOption,
+        user_note: selectedOption === 'continue' ? '已在电脑端处理' : '用户取消任务',
+      }),
+    });
+    const body = await response.json();
+    statusBox.textContent = body.message || '人工确认已发送';
+    appendTimeline(statusBox.textContent, response.ok ? 'success' : 'failed');
+  } catch (error) {
+    statusBox.textContent = '人工确认发送失败';
+    appendTimeline(statusBox.textContent, 'failed');
+  }
 }
 
 function buildBrowserSummary(observation) {
@@ -144,6 +200,7 @@ function connectMobileSocket() {
       const observation = message.final_observation || {};
       const data = observation.data || {};
       const errorCode = observation.error?.code;
+      const internalCode = observation.error?.internal_code;
       if (data.status_reason === 'executing_current_skill') {
         statusBox.textContent = 'Agent 正在响应本次状态查询';
       } else {
@@ -155,13 +212,37 @@ function connectMobileSocket() {
         timestamp: observation.timestamp,
         observation,
         errorCode,
+        internalCode,
       });
       return;
     }
 
     if (message.type === 'circuit_breaker') {
       statusBox.textContent = '任务已触发熔断，等待人工确认';
-      appendTimeline(message.reason || '任务已触发熔断', 'warning');
+      appendTimeline(message.reason || '任务已触发熔断', 'warning', {
+        humanConfirmation: {
+          task_id: message.task_id,
+          message: message.message,
+          pause_context: message.pause_context,
+          options: [
+            { id: 'continue', label: '我已处理，继续执行' },
+            { id: 'cancel', label: '取消任务' },
+          ],
+        },
+      });
+      return;
+    }
+
+    if (message.type === 'human_confirmation_required') {
+      statusBox.textContent = message.message || '任务等待人工确认';
+      appendTimeline(statusBox.textContent, 'warning', {
+        skill_name: message.skill_name,
+        status: 'waiting_human_confirmation',
+        timestamp: message.timestamp,
+        humanConfirmation: message,
+        errorCode: message.pause_context?.last_error?.code,
+        internalCode: message.pause_context?.last_error?.internal_code,
+      });
     }
   });
 

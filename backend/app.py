@@ -9,20 +9,26 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from gateway import gateway_state, router, send_skill_call
+from gateway import gateway_state, router, send_human_response, send_skill_call
 from session_manager import session_manager
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
-app = FastAPI(title="LEBO CLAW Phase 3 MVP")
+app = FastAPI(title="LEBO CLAW Phase 4 MVP")
 app.include_router(router)
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
 
 class TaskRequest(BaseModel):
     user_input: str
+
+
+class HumanResponseRequest(BaseModel):
+    task_id: str
+    selected_option: str
+    user_note: str = ""
 
 
 @app.get("/")
@@ -71,3 +77,20 @@ async def create_task(request: TaskRequest) -> Any:
         "skill_name": skill_call["skill_name"],
         "message": "任务已创建，已下发给 Windows Agent",
     }
+
+
+@app.post("/api/human_response")
+async def human_response(request: HumanResponseRequest) -> Any:
+    if request.selected_option not in {"continue", "cancel"}:
+        raise HTTPException(status_code=400, detail="selected_option 仅支持 continue 或 cancel")
+    if not gateway_state.has_agent:
+        return JSONResponse(status_code=503, content={"ok": False, "message": "Windows Agent 未连接"})
+
+    payload = await send_human_response(request.task_id, request.selected_option, request.user_note)
+    session_manager.update_task(
+        request.task_id,
+        "RESUMING" if request.selected_option == "continue" else "CANCELLED",
+        message="已收到人工确认",
+        event=payload,
+    )
+    return {"ok": True, "message": "人工确认已发送"}
