@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 import websockets
@@ -15,6 +16,7 @@ class AgentWebSocketClient:
         self.gateway_url = gateway_url
         self.core = core
         self._websocket: websockets.WebSocketClientProtocol | None = None
+        self._send_lock = asyncio.Lock()
 
     async def run_forever(self) -> None:
         backoff_seconds = 1
@@ -47,7 +49,8 @@ class AgentWebSocketClient:
     async def send_json(self, payload: dict[str, Any]) -> None:
         if self._websocket is None:
             raise ConnectionError("WebSocket is not connected")
-        await self._websocket.send(json.dumps(payload, ensure_ascii=False))
+        async with self._send_lock:
+            await self._websocket.send(json.dumps(payload, ensure_ascii=False))
 
     async def send_heartbeat_loop(self) -> None:
         while True:
@@ -67,8 +70,30 @@ class AgentWebSocketClient:
                 continue
 
             if message.get("type") == "skill_call":
-                await self.core.handle_skill_call(message, self.send_json)
+                task_id = message.get("task_id")
+                if not task_id:
+                    print(f"[agent] skill_call without task_id ignored: {message}")
+                    continue
+
+                if not self.core.reserve_task(task_id):
+                    busy_task = asyncio.create_task(self.core.reject_busy(message, self))
+                    busy_task.add_done_callback(self._log_background_task_result)
+                    continue
+
+                start_time_perf = time.perf_counter()
+                task = asyncio.create_task(
+                    self.core.execute_reserved_skill_call(message, self, start_time_perf)
+                )
+                task.add_done_callback(self._log_background_task_result)
             else:
                 print(f"[agent] unsupported message ignored: {message}")
 
         raise ConnectionClosed(None, None)
+
+    def _log_background_task_result(self, task: asyncio.Task) -> None:
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[agent] background skill task failed: {exc}")

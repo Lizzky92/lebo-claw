@@ -9,18 +9,50 @@ const agentStatus = document.getElementById('agentStatus');
 let mobileSocket = null;
 let agentOnline = false;
 
-function appendTimeline(message, kind = 'info') {
+function formatEventTime(timestamp) {
+  if (!timestamp) {
+    return new Date().toLocaleTimeString();
+  }
+  return new Date(timestamp).toLocaleTimeString();
+}
+
+function appendTimeline(message, kind = 'info', details = {}) {
   const item = document.createElement('li');
   item.className = `timeline-item ${kind}`;
 
   const time = document.createElement('time');
-  time.textContent = new Date().toLocaleTimeString();
+  time.textContent = formatEventTime(details.timestamp);
+
+  const content = document.createElement('div');
+  content.className = 'timeline-content';
 
   const text = document.createElement('span');
-  text.textContent = message;
+  const parts = [];
+  if (details.skill_name) {
+    parts.push(`[${details.skill_name}]`);
+  }
+  if (details.status) {
+    parts.push(`status=${details.status}`);
+  }
+  parts.push(message);
+  text.textContent = parts.join(' ');
+  content.appendChild(text);
+
+  if (details.errorCode) {
+    const error = document.createElement('code');
+    error.className = 'error-code';
+    error.textContent = `error.code=${details.errorCode}`;
+    content.appendChild(error);
+  }
+
+  if (details.observation) {
+    const pre = document.createElement('pre');
+    pre.textContent = JSON.stringify(details.observation, null, 2);
+    content.appendChild(pre);
+  }
 
   item.appendChild(time);
-  item.appendChild(text);
+  item.appendChild(content);
   timeline.prepend(item);
 }
 
@@ -56,13 +88,30 @@ function connectMobileSocket() {
 
     if (message.type === 'step_update') {
       statusBox.textContent = `正在执行：${message.message}`;
-      appendTimeline(message.message, 'info');
+      appendTimeline(message.message, 'info', {
+        skill_name: message.skill_name,
+        status: message.status,
+        timestamp: message.timestamp,
+      });
       return;
     }
 
     if (message.type === 'task_complete') {
-      statusBox.textContent = message.status === 'success' ? '任务完成' : '任务失败';
-      appendTimeline(message.message, message.status === 'success' ? 'success' : 'failed');
+      const observation = message.final_observation || {};
+      const data = observation.data || {};
+      const errorCode = observation.error?.code;
+      if (data.status_reason === 'executing_current_skill') {
+        statusBox.textContent = 'Agent 正在响应本次状态查询';
+      } else {
+        statusBox.textContent = message.status === 'success' ? '任务完成' : '任务失败';
+      }
+      appendTimeline(message.message, message.status === 'success' ? 'success' : 'failed', {
+        skill_name: message.skill_name,
+        status: message.status,
+        timestamp: observation.timestamp,
+        observation,
+        errorCode,
+      });
       return;
     }
 
@@ -114,6 +163,12 @@ taskForm.addEventListener('submit', async (event) => {
 
     statusBox.textContent = '任务已创建，等待 Windows Agent 执行';
     appendTimeline(body.message || '任务已创建，已下发给 Windows Agent', 'success');
+    if (body.skill_name) {
+      appendTimeline(`后端已选择 ${body.skill_name}`, 'info', {
+        skill_name: body.skill_name,
+        status: 'dispatched',
+      });
+    }
     taskInput.value = '';
   } catch (error) {
     statusBox.textContent = '无法连接后端，请确认服务已启动';

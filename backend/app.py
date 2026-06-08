@@ -16,7 +16,7 @@ from session_manager import session_manager
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
-app = FastAPI(title="LEBO CLAW Phase 1 MVP")
+app = FastAPI(title="LEBO CLAW Phase 2 MVP")
 app.include_router(router)
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
@@ -56,17 +56,18 @@ async def create_task(request: TaskRequest) -> Any:
     session_manager.update_task(task_id, "DISPATCHING_TO_AGENT", message="任务正在下发给 Windows Agent")
 
     try:
-        await send_skill_call(task_id)
+        skill_call = await send_skill_call(task_id, user_input)
     except Exception as exc:
-        session_manager.update_task(task_id, "TASK_FAILED", message="任务下发失败")
+        session_manager.update_task(task_id, "FAILED", message="任务下发失败")
         return JSONResponse(
             status_code=503,
             content={"ok": False, "message": f"Windows Agent 未连接: {exc}"},
         )
 
-    session_manager.update_task(task_id, "WAITING_AGENT_RESULT", message="任务已创建，已下发给 Windows Agent")
+    session_manager.update_task(task_id, "DISPATCHING_TO_AGENT", message="任务已创建，已下发给 Windows Agent")
     return {
         "ok": True,
         "task_id": task_id,
+        "skill_name": skill_call["skill_name"],
         "message": "任务已创建，已下发给 Windows Agent",
     }

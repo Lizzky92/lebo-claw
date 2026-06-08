@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from skill_dispatcher import build_skill_call
 from session_manager import session_manager
 
 
@@ -38,20 +39,17 @@ async def broadcast_mobile(message: dict[str, Any]) -> None:
         gateway_state.mobile_clients.discard(ws)
 
 
-async def send_skill_call(task_id: str) -> None:
+async def send_skill_call(task_id: str, user_input: str) -> dict[str, Any]:
     if gateway_state.agent_ws is None:
         raise RuntimeError("Windows Agent 未连接")
 
-    payload = {
-        "type": "skill_call",
-        "task_id": task_id,
-        "skill_name": "Dummy_Skill",
-        "params": {},
-        "observation_level": "light",
-        "timeout_ms": 60000,
-    }
+    payload = build_skill_call(task_id, user_input)
     await gateway_state.agent_ws.send_json(payload)
-    print(f"[gateway] dispatched Dummy_Skill task_id={task_id}")
+    print(
+        f"[gateway] dispatched {payload['skill_name']} task_id={task_id} "
+        f"params={json.dumps(payload['params'], ensure_ascii=False)}"
+    )
+    return payload
 
 
 async def handle_agent_message(message: dict[str, Any]) -> None:
@@ -80,7 +78,7 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
         if task_id:
             session_manager.update_task(
                 task_id,
-                "STEP_DONE",
+                "RUNNING",
                 message=message.get("message"),
                 event=message,
             )
@@ -90,7 +88,7 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
 
     if message_type == "task_complete":
         task_id = message.get("task_id")
-        status = "TASK_COMPLETED" if message.get("status") == "success" else "TASK_FAILED"
+        status = "COMPLETED" if message.get("status") == "success" else "FAILED"
         if task_id:
             session_manager.update_task(
                 task_id,
