@@ -16,7 +16,7 @@ from session_manager import session_manager
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
-app = FastAPI(title="LEBO CLAW Phase 2 MVP")
+app = FastAPI(title="LEBO CLAW Phase 3 MVP")
 app.include_router(router)
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 

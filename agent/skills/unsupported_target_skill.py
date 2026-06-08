@@ -17,7 +17,7 @@ class UnsupportedTargetSkill(BaseSkill):
             step_index=1,
             step_name="能力占位",
             status="failed",
-            message=f"该目标能力属于 {planned_phase}，Phase 2 仅返回安全占位反馈",
+            message=f"该目标能力属于 {planned_phase}，当前阶段仅返回安全占位反馈",
         )
 
         error = {
@@ -31,21 +31,21 @@ class UnsupportedTargetSkill(BaseSkill):
         )
         await ctx.reporter.send_task_complete(
             status="failed",
-            message=f"Phase 2 尚未实现该目标能力：{target}",
+            message=f"当前阶段尚未实现该目标能力：{target}",
             final_observation=observation,
             total_steps=1,
         )
 
     def _detail_for_target(self, target: str) -> str:
         if target == "movie_play":
-            return "Phase 2 尚未实现真实浏览器 DOM 自动化和视频播放控制"
+            return "当前阶段尚未实现 Movie_Play_Skill 和视频播放控制"
         if target == "meeting":
-            return "Phase 2 尚未实现真实腾讯会议控制"
-        return "Phase 2 尚未实现该目标场景"
+            return "当前阶段尚未实现真实腾讯会议控制"
+        return "当前阶段尚未实现该目标场景"
 
     def _suggestion_for_target(self, target: str, planned_phase: str) -> str:
         if target == "movie_play":
-            return "请在 Phase 3 / Phase 4 实现 Browser Tools 与 Movie_Play_Skill 后再支持"
+            return "请在 Phase 4 实现 Movie_Play_Skill 后再支持"
         if target == "meeting":
             return "请在 Phase 5 / Phase 6 实现 Desktop Tools 与 Meeting Skills 后再支持"
         return f"请在 {planned_phase} 实现对应 Tool 与 Skill 后再支持"

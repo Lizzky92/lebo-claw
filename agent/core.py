@@ -22,7 +22,19 @@ class AgentCore:
         self.current_task_id: str | None = None
         self.capabilities = {
             "skills": list_skill_names(),
-            "tools": ["system_open_url", "app_open", "system_status_snapshot"],
+            "tools": [
+                "system_open_url",
+                "app_open",
+                "system_status_snapshot",
+                "browser_open",
+                "browser_snapshot",
+                "browser_click_ref",
+                "browser_type_ref",
+                "browser_press_key",
+                "browser_verify_page_loaded",
+                "browser_verify_url_contains",
+                "browser_verify_title_exists",
+            ],
             "max_steps_per_task": 20,
         }
 

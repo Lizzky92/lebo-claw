@@ -46,6 +46,11 @@ function appendTimeline(message, kind = 'info', details = {}) {
   }
 
   if (details.observation) {
+    const browserSummary = buildBrowserSummary(details.observation);
+    if (browserSummary) {
+      content.appendChild(browserSummary);
+    }
+
     const pre = document.createElement('pre');
     pre.textContent = JSON.stringify(details.observation, null, 2);
     content.appendChild(pre);
@@ -54,6 +59,45 @@ function appendTimeline(message, kind = 'info', details = {}) {
   item.appendChild(time);
   item.appendChild(content);
   timeline.prepend(item);
+}
+
+function buildBrowserSummary(observation) {
+  const data = observation?.data || {};
+  if (!data.snapshot_id && !data.url && !data.ref_count) {
+    return null;
+  }
+
+  const summary = document.createElement('div');
+  summary.className = 'browser-summary';
+
+  const fields = [
+    ['当前 URL', data.url],
+    ['页面标题', data.title],
+    ['snapshot_id', data.snapshot_id],
+    ['ref_count', data.ref_count],
+  ];
+
+  fields.forEach(([label, value]) => {
+    if (value === undefined || value === null || value === '') {
+      return;
+    }
+    const row = document.createElement('div');
+    row.textContent = `${label}: ${value}`;
+    summary.appendChild(row);
+  });
+
+  if (Array.isArray(data.refs_preview) && data.refs_preview.length > 0) {
+    const refs = document.createElement('ol');
+    refs.className = 'refs-preview';
+    data.refs_preview.slice(0, 8).forEach((ref) => {
+      const item = document.createElement('li');
+      item.textContent = `${ref.ref} role=${ref.role || '-'} name=${ref.name || '-'} source=${ref.source} element_type=${ref.element_type || '-'} interactable=${ref.interactable}`;
+      refs.appendChild(item);
+    });
+    summary.appendChild(refs);
+  }
+
+  return summary;
 }
 
 function setAgentStatus(status, agentId) {

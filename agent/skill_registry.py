@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from skills.browser_open_skill import BrowserOpenSkill
+from skills.browser_smoke_test_skill import BrowserSmokeTestSkill
 from skills.dummy_skill import DummySkill
 from skills.open_app_skill import OpenAppSkill
 from skills.open_url_skill import OpenUrlSkill
@@ -13,6 +15,8 @@ SKILL_REGISTRY = {
     "OpenAppSkill": OpenAppSkill(),
     "SystemStatusSkill": SystemStatusSkill(),
     "UnsupportedTargetSkill": UnsupportedTargetSkill(),
+    "BrowserOpenSkill": BrowserOpenSkill(),
+    "BrowserSmokeTestSkill": BrowserSmokeTestSkill(),
 }
 
 
