@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LEBO CLAW / 龙虾脑</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="hero">
+        <p class="eyebrow">Phase 1 MVP</p>
+        <h1>LEBO CLAW / 龙虾脑</h1>
+        <p class="subtitle">手机端输入任务，Windows Agent 模拟执行并实时回传状态。</p>
+      </section>
+
+      <section class="panel">
+        <div class="agent-row">
+          <span id="agentDot" class="status-dot offline"></span>
+          <span id="agentStatus">Windows Agent 未连接</span>
+        </div>
+
+        <form id="taskForm" class="task-form">
+          <label for="taskInput">任务指令</label>
+          <textarea id="taskInput" rows="4" placeholder="例如：帮我创建一个腾讯会议"></textarea>
+          <button id="sendButton" type="submit">发送任务</button>
+        </form>
+
+        <div id="statusBox" class="status-box">等待输入任务</div>
+      </section>
+
+      <section class="timeline-section">
+        <h2>任务时间线</h2>
+        <ol id="timeline" class="timeline"></ol>
+      </section>
+    </main>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>
