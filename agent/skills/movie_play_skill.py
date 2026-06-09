@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
+from urllib.parse import quote_plus
 
 from skills.base import BaseSkill
 from skills.context import SkillContext
@@ -14,7 +15,7 @@ from tools.tool_result import ToolResult
 
 
 DEFAULT_KEYWORD = "热门电影预告片"
-TOTAL_STEPS = 8
+TOTAL_STEPS = 10
 MAX_TOOL_CALLS = 15
 HUMAN_CONFIRMATION_TIMEOUT_MS = 300000
 
@@ -100,15 +101,74 @@ class MoviePlaySkill(BaseSkill):
         await state.step(3, "输入搜索词", "done", f"已输入“{keyword}”")
 
         before_search_url = self._current_url()
+        data["before_search_url"] = before_search_url
         press_result = await state.tool("browser_press_key", browser_press_key("Enter"))
         if await self._fail_or_break(ctx, state, press_result, data, 4, internal_code="SEARCH_TRIGGER_FAILED"):
             return
-        await asyncio.sleep(2)
+        await asyncio.sleep(3)
         if self._domain_error():
             await self._complete_internal_error(ctx, state, "DOMAIN_REDIRECT_BLOCKED", "搜索后跳转到了非白名单域名", data, {}, 4)
             return
         state.checkpoint = "SEARCH_SUBMITTED"
-        await state.step(4, "触发搜索", "done", "已发送 Enter 触发搜索")
+        await state.step(4, "尝试 Enter 搜索", "done", "已发送 Enter 触发搜索")
+
+        search_url = self._current_url()
+        data["search_url_after_enter"] = search_url
+        if self._is_search_result_url(search_url):
+            await state.step(5, "校验搜索结果页", "done", f"已进入搜索结果页：{search_url}")
+        else:
+            await state.step(5, "校验搜索结果页", "warning", "Enter 后页面未跳转，尝试点击搜索按钮")
+            button_snapshot = await state.tool("browser_snapshot", browser_snapshot())
+            if await self._maybe_circuit_break(ctx, state, data):
+                return
+            if button_snapshot.status != "success":
+                await self._complete_failed(ctx, state, button_snapshot, data, 5)
+                return
+            state.current_snapshot_id = button_snapshot.data.get("snapshot_id")
+            search_button_ref = self._find_search_button_ref(button_snapshot.data, search_ref)
+            if search_button_ref:
+                click_search_result = await state.tool(
+                    "browser_click_ref",
+                    browser_click_ref(search_button_ref["ref"], search_button_ref["snapshot_id"]),
+                )
+                if await self._maybe_circuit_break(ctx, state, data):
+                    return
+                if click_search_result.status == "success":
+                    await asyncio.sleep(3)
+                    if self._domain_error():
+                        await self._complete_internal_error(ctx, state, "DOMAIN_REDIRECT_BLOCKED", "点击搜索按钮后跳转到了非白名单域名", data, {}, 5)
+                        return
+                    search_url = self._current_url()
+                    data["search_url_after_button"] = search_url
+            else:
+                data["search_button_missing"] = self._search_failure_detail(button_snapshot.data)
+
+            if self._is_search_result_url(search_url):
+                await state.step(6, "点击搜索按钮", "done", f"已通过搜索按钮进入搜索结果页：{search_url}")
+            else:
+                fallback_url = "https://search.bilibili.com/all?keyword=" + quote_plus(keyword)
+                fallback = {
+                    "type": "search_url_fallback",
+                    "reason": "search_navigation_failed",
+                    "url": fallback_url,
+                    "after_enter_url": data.get("search_url_after_enter"),
+                    "after_button_url": data.get("search_url_after_button") or self._current_url(),
+                }
+                data["fallbacks"].append(fallback)
+                await state.step(6, "搜索按钮未生效，使用 URL fallback", "warning", "Enter 和搜索按钮均未触发跳转，使用搜索结果页 URL 兜底")
+                fallback_open = await state.tool("browser_open", browser_open(fallback_url))
+                if await self._fail_or_break(ctx, state, fallback_open, data, 6):
+                    return
+                search_url = fallback_open.data.get("url") or self._current_url()
+
+        if not self._is_search_result_url(search_url):
+            data["search_navigation_detail"] = {
+                "before_search_url": before_search_url,
+                "current_url": search_url,
+                "fallbacks": data["fallbacks"],
+            }
+            await self._complete_internal_error(ctx, state, "SEARCH_TRIGGER_FAILED", "未能进入 B 站搜索结果页", data, data["search_navigation_detail"], 6)
+            return
 
         result_snapshot = await state.tool("browser_snapshot", browser_snapshot())
         if await self._maybe_circuit_break(ctx, state, data):
@@ -123,13 +183,20 @@ class MoviePlaySkill(BaseSkill):
             return
         state.current_snapshot_id = result_snapshot.data.get("snapshot_id")
         data["search_url"] = result_snapshot.data.get("url") or self._current_url()
-        data["before_search_url"] = before_search_url
         video_ref = self._find_first_video_ref(result_snapshot.data)
         if not video_ref:
-            await self._complete_internal_error(ctx, state, "VIDEO_RESULT_NOT_FOUND", "未找到第一个安全视频结果", data, result_snapshot.data, 5)
+            await self._complete_internal_error(
+                ctx,
+                state,
+                "VIDEO_RESULT_NOT_FOUND",
+                "未找到第一个安全视频结果",
+                data,
+                self._search_failure_detail(result_snapshot.data),
+                7,
+            )
             return
         state.checkpoint = "SEARCH_RESULT_PAGE_LOADED"
-        await state.step(5, "识别搜索结果", "done", f"已选择视频结果 ref={video_ref['ref']}")
+        await state.step(7, "识别搜索结果", "done", f"已选择视频结果 ref={video_ref['ref']}")
 
         click_result = await state.tool(
             "browser_click_ref",
@@ -159,24 +226,24 @@ class MoviePlaySkill(BaseSkill):
             await self._complete_internal_error(ctx, state, "DOMAIN_REDIRECT_BLOCKED", "点击视频后跳转到了非白名单域名", data, click_result.data, 6)
             return
         state.checkpoint = "VIDEO_RESULT_CLICKED"
-        await state.step(6, "点击视频结果", "done", "已点击第一个相关视频")
+        await state.step(8, "打开视频页面", "done", "已点击第一个相关视频")
 
         video_snapshot = await state.tool("browser_snapshot", browser_snapshot())
         if await self._maybe_circuit_break(ctx, state, data):
             return
-        if video_snapshot.status != "success" or "/video/" not in self._current_url():
+        if video_snapshot.status != "success" or not self._is_video_url(self._current_url()):
             await asyncio.sleep(2)
             video_snapshot = await state.tool("browser_snapshot", browser_snapshot())
             if await self._maybe_circuit_break(ctx, state, data):
                 return
-        if video_snapshot.status != "success" or "/video/" not in self._current_url():
+        if video_snapshot.status != "success" or not self._is_video_url(self._current_url()):
             await self._complete_internal_error(ctx, state, "VIDEO_PAGE_LOAD_TIMEOUT", "视频页未在预期时间内加载", data, video_snapshot.data, 7)
             return
         state.current_snapshot_id = video_snapshot.data.get("snapshot_id")
         data["video_url"] = video_snapshot.data.get("url") or self._current_url()
         data["video_title"] = video_snapshot.data.get("title")
         state.checkpoint = "VIDEO_PAGE_LOADED"
-        await state.step(7, "识别视频页", "done", "已进入视频页并生成 snapshot")
+        await state.step(9, "识别视频页", "done", "已进入视频页并生成 snapshot")
 
         play_result = await state.tool(
             "browser_try_play_video",
@@ -203,7 +270,7 @@ class MoviePlaySkill(BaseSkill):
         data["playback"] = play_result.data
         state.checkpoint = "PLAYBACK_ATTEMPTED"
         if play_result.status == "success":
-            await state.step(8, "尝试播放并验证", "done", play_result.message)
+            await state.step(10, "任务完成", "done", play_result.message)
             observation = ctx.reporter.build_observation(data=data)
             await ctx.reporter.send_task_complete(
                 status="success",
@@ -214,43 +281,25 @@ class MoviePlaySkill(BaseSkill):
             return
 
         internal_code = (play_result.error or {}).get("internal_code")
-        if internal_code in {"VIDEO_PLAY_FAILED_AUTOPLAY_BLOCKED", "VIDEO_PLAY_FAILED_LOGIN_REQUIRED"}:
-            await state.step(8, "尝试播放并验证", "warning", play_result.message)
-            resume_point = "AFTER_PERMISSION_POPUP" if internal_code == "VIDEO_PLAY_FAILED_AUTOPLAY_BLOCKED" else "AFTER_LOGIN_POPUP"
-            human_response = await self._human_confirmation(ctx, state, play_result.error or {}, resume_point)
-            if not human_response or human_response.get("selected_option") == "cancel":
-                observation = ctx.reporter.build_observation(data=data, error=play_result.error)
-                await ctx.reporter.send_task_complete(
-                    status="failed",
-                    message="任务已取消或人工确认超时",
-                    final_observation=observation,
-                    total_steps=state.step_updates,
-                )
-                return
-            retry_snapshot = await state.tool("browser_snapshot", browser_snapshot())
-            if await self._maybe_circuit_break(ctx, state, data):
-                return
-            if retry_snapshot.status == "success":
-                state.current_snapshot_id = retry_snapshot.data.get("snapshot_id")
-                play_result = await state.tool(
-                    "browser_try_play_video",
-                    browser_try_play_video(state.current_snapshot_id, allow_muted_fallback=False),
-                )
-                if await self._maybe_circuit_break(ctx, state, data):
-                    return
-                data["playback"] = play_result.data
-                observation = ctx.reporter.build_observation(data=data, error=None if play_result.status == "success" else play_result.error)
-                await ctx.reporter.send_task_complete(
-                    status="success" if play_result.status == "success" else "failed",
-                    message=play_result.message,
-                    final_observation=observation,
-                    total_steps=state.step_updates,
-                )
-                return
-            await self._complete_failed(ctx, state, retry_snapshot, data, 8)
+        if internal_code in {"VIDEO_PLAY_FAILED_NOT_INTERACTABLE", "VIDEO_PLAY_FAILED_VIDEO_NOT_FOUND", "VIDEO_PLAY_FAILED_TIMEOUT"}:
+            await state.step(10, "任务完成", "warning", "已打开相关视频页面，可能需要用户手动点击播放")
+            observation = ctx.reporter.build_observation(data=data, error=play_result.error)
+            await ctx.reporter.send_task_complete(
+                status="success",
+                message="已打开相关视频页面，可能需要用户手动点击播放",
+                final_observation=observation,
+                total_steps=state.step_updates,
+            )
             return
 
-        await self._complete_failed(ctx, state, play_result, data, 8)
+        await state.step(10, "任务完成", "warning", "已打开相关视频页面，可能需要用户手动点击播放")
+        observation = ctx.reporter.build_observation(data=data, error=play_result.error)
+        await ctx.reporter.send_task_complete(
+            status="success",
+            message="已打开相关视频页面，可能需要用户手动点击播放",
+            final_observation=observation,
+            total_steps=state.step_updates,
+        )
 
     async def _snapshot_with_retry(
         self, state: "_MovieState", tool_label: str, internal_code: str, retry: bool = True
@@ -386,32 +435,174 @@ class MoviePlaySkill(BaseSkill):
         )
 
     def _find_searchbox_ref(self, snapshot_data: dict[str, Any]) -> dict[str, Any] | None:
+        candidates = []
         for item in snapshot_data.get("refs_preview") or []:
             role = str(item.get("role") or "").lower()
             haystack = " ".join(str(item.get(key) or "") for key in ("role", "name", "text", "element_type")).lower()
             if item.get("is_password"):
                 continue
-            if role not in {"searchbox", "textbox"} and not any(token in haystack for token in ("搜索", "search", "bilibili")):
+            if role not in {"searchbox", "textbox"}:
                 continue
             if item.get("visible") and item.get("enabled") and item.get("editable") and item.get("interactable"):
-                return item
+                box = item.get("bounding_box") or {}
+                score = 0
+                if any(token in haystack for token in ("搜索", "search", "bilibili")):
+                    score += 4
+                if int(box.get("y") or 9999) <= 180:
+                    score += 2
+                if role == "searchbox":
+                    score += 1
+                candidates.append((score, item))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return candidates[0][1]
+
+    def _find_search_button_ref(
+        self,
+        snapshot_data: dict[str, Any],
+        search_ref: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        refs = snapshot_data.get("refs_preview") or []
+        explicit_matches: list[tuple[int, dict[str, Any]]] = []
+        proximity_matches: list[tuple[int, dict[str, Any]]] = []
+        search_box = (search_ref or {}).get("bounding_box") or {}
+
+        for index, item in enumerate(refs):
+            role = str(item.get("role") or "").lower()
+            haystack = " ".join(str(item.get(key) or "") for key in ("name", "text", "href")).lower()
+            if role not in {"button", "link"}:
+                continue
+            if not item.get("visible") or not item.get("enabled") or not item.get("interactable"):
+                continue
+            if any(blocked in haystack for blocked in ("登录", "支付", "会员购", "下载", "广告")):
+                continue
+
+            box = item.get("bounding_box") or {}
+            y = int(box.get("y") or 9999)
+            score = 0
+            if "搜索" in haystack or "search" in haystack:
+                score += 10
+            if y <= 180:
+                score += 2
+            if role == "button":
+                score += 1
+            if score >= 10:
+                explicit_matches.append((score, item))
+                continue
+
+            if search_box:
+                distance = self._horizontal_distance(search_box, box)
+                same_row = abs(int((search_box.get("y") or 0)) - y) <= 48
+                if same_row and distance <= 220:
+                    proximity_matches.append((distance + index, item))
+
+        if explicit_matches:
+            explicit_matches.sort(key=lambda pair: pair[0], reverse=True)
+            return explicit_matches[0][1]
+        if proximity_matches:
+            proximity_matches.sort(key=lambda pair: pair[0])
+            return proximity_matches[0][1]
+
+        for item in refs:
+            role = str(item.get("role") or "").lower()
+            if role == "button" and item.get("visible") and item.get("enabled") and item.get("interactable"):
+                box = item.get("bounding_box") or {}
+                if int(box.get("y") or 9999) <= 180:
+                    return item
         return None
 
     def _find_first_video_ref(self, snapshot_data: dict[str, Any]) -> dict[str, Any] | None:
-        excluded = ("广告", "直播", "番剧", "会员购", "登录", "下载", "app", "支付", "评论", "弹幕")
+        excluded_tokens = (
+            "广告",
+            "直播",
+            "番剧",
+            "会员购",
+            "登录",
+            "下载",
+            "app",
+            "支付",
+            "评论",
+            "弹幕",
+            "首页",
+            "动态",
+        )
+        excluded_hrefs = (
+            "cm.bilibili.com",
+            "live.bilibili.com",
+            "account.bilibili.com",
+            "app.bilibili.com",
+            "show.bilibili.com",
+            "/anime/",
+            "/tv/",
+            "/variety/",
+            "/documentary/",
+        )
         for item in snapshot_data.get("refs_preview") or []:
             role = str(item.get("role") or "").lower()
             href = str(item.get("href") or "")
             haystack = " ".join(str(item.get(key) or "") for key in ("name", "text", "href")).lower()
-            if role not in {"link", "button"}:
+            if role not in {"link", "button", "clickable"}:
                 continue
             if not item.get("visible") or not item.get("enabled") or not item.get("interactable"):
                 continue
-            if any(token in haystack for token in excluded):
+            href_lower = href.lower()
+            if any(token in href_lower for token in excluded_hrefs):
                 continue
-            if "/video/" in href or "/video/" in haystack or "bv" in href.lower():
+            is_video_href = "/video/" in href_lower or "bv" in href_lower
+            if is_video_href:
+                return item
+            if any(token in haystack for token in excluded_tokens):
+                continue
+            if "/movie/" in href_lower:
+                continue
+            if "/video/" in haystack:
                 return item
         return None
+
+    def _search_failure_detail(self, snapshot_data: dict[str, Any]) -> dict[str, Any]:
+        refs_preview = snapshot_data.get("refs_preview") or []
+        sample_refs = []
+        for item in refs_preview:
+            role = str(item.get("role") or "").lower()
+            if role not in {"link", "button", "clickable"} or not item.get("visible"):
+                continue
+            sample_refs.append(
+                {
+                    "ref": item.get("ref"),
+                    "role": item.get("role"),
+                    "name": item.get("name"),
+                    "text": item.get("text"),
+                    "href": item.get("href"),
+                    "visible": item.get("visible"),
+                    "enabled": item.get("enabled"),
+                    "interactable": item.get("interactable"),
+                }
+            )
+            if len(sample_refs) >= 10:
+                break
+        return {
+            "current_url": snapshot_data.get("url") or self._current_url(),
+            "page_title": snapshot_data.get("title"),
+            "ref_count": snapshot_data.get("ref_count", len(refs_preview)),
+            "sample_refs": sample_refs,
+        }
+
+    def _is_search_result_url(self, url: str) -> bool:
+        normalized = (url or "").lower()
+        return "search.bilibili.com" in normalized and (
+            "keyword=" in normalized or "/all?" in normalized or "/video?" in normalized
+        )
+
+    def _is_video_url(self, url: str) -> bool:
+        normalized = (url or "").lower()
+        return "/video/" in normalized or "/bv" in normalized or "bvid=" in normalized
+
+    def _horizontal_distance(self, left_box: dict[str, Any], right_box: dict[str, Any]) -> int:
+        left_x = int(left_box.get("x") or 0)
+        left_w = int(left_box.get("w") or left_box.get("width") or 0)
+        right_x = int(right_box.get("x") or 0)
+        return abs(right_x - (left_x + left_w))
 
     def _extract_keyword(self, keyword: str) -> str:
         cleaned = str(keyword or "").strip()

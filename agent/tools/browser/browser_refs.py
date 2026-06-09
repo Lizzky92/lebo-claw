@@ -19,6 +19,7 @@ class BrowserRef:
     editable: bool
     element_type: str | None
     href: str | None
+    bounding_box: dict[str, int] | None
     is_password: bool
     interactable: bool
 
@@ -35,6 +36,7 @@ class BrowserRef:
             "enabled": self.enabled,
             "editable": self.editable,
             "href": self.href,
+            "bounding_box": self.bounding_box,
             "is_password": self.is_password,
             "interactable": self.interactable,
         }
@@ -129,6 +131,7 @@ def build_browser_ref(
     element_type: str | None,
     is_password: bool,
     href: str | None = None,
+    bounding_box: dict[str, int] | None = None,
 ) -> BrowserRef:
     interactable = bool(visible and enabled and locator is not None)
     return BrowserRef(
@@ -145,6 +148,7 @@ def build_browser_ref(
         editable=editable,
         element_type=element_type,
         href=href,
+        bounding_box=bounding_box,
         is_password=is_password,
         interactable=interactable,
     )

@@ -186,6 +186,12 @@ async def _collect_dom_candidates(page: Any) -> list[dict[str, Any]]:
                             enabled: !disabled,
                             editable,
                             href: el.getAttribute("href") || "",
+                            bounding_box: {
+                                x: Math.round(rect.x),
+                                y: Math.round(rect.y),
+                                w: Math.round(rect.width),
+                                h: Math.round(rect.height)
+                            },
                             fingerprint
                         };
                     }"""
@@ -257,6 +263,7 @@ def _build_refs(
             element_type=candidate.get("tag"),
             is_password=detect_is_password(candidate),
             href=candidate.get("href"),
+            bounding_box=candidate.get("bounding_box"),
         )
         session.ref_store.add_ref(browser_ref)
         refs_preview.append(browser_ref.preview())
@@ -283,6 +290,7 @@ def _build_refs(
             element_type=None,
             is_password=False,
             href=None,
+            bounding_box=None,
         )
         session.ref_store.add_ref(browser_ref)
         refs_preview.append(browser_ref.preview())
