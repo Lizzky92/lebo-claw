@@ -165,6 +165,21 @@ def _contains_meeting_intent(cleaned: str) -> bool:
 
 
 def _contains_movie_play_intent(cleaned: str) -> bool:
-    content_hit = any(token in cleaned for token in ("电影", "预告片", "视频", "b站视频", "相关视频", "哔哩哔哩视频", "mv", "评测"))
+    content_hit = any(
+        token in cleaned
+        for token in (
+            "电影",
+            "预告片",
+            "视频",
+            "b站视频",
+            "相关视频",
+            "哔哩哔哩视频",
+            "mv",
+            "评测",
+            "世界杯",
+            "决赛",
+            "体育",
+        )
+    )
     action_hit = any(token in cleaned for token in ("搜索", "播放", "找", "打开", "看"))
     return content_hit and action_hit

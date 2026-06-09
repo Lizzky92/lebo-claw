@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 
 from tools.browser.browser_security import (
     current_url_error,
@@ -90,22 +91,59 @@ async def browser_click_ref(ref: str, snapshot_id: str) -> ToolResult:
                 },
             )
 
-        popup_task = asyncio.create_task(page.wait_for_event("popup", timeout=1500))
+        old_page_url = page.url
+        clicked_href = browser_ref.href
+        clicked_name = browser_ref.name
+        clicked_text = browser_ref.text
+        context = browser_session.context
+
+        popup_task = asyncio.create_task(page.wait_for_event("popup", timeout=5000))
+        context_page_task = (
+            asyncio.create_task(context.wait_for_event("page", timeout=5000))
+            if context is not None
+            else None
+        )
         try:
             await browser_ref.locator.click(timeout=5000)
-            try:
-                popup_page = await popup_task
-                await popup_page.wait_for_load_state("domcontentloaded", timeout=5000)
-                browser_session.page = popup_page
-            except Exception:
-                pass
+
+            new_page = await _wait_for_new_page(page, popup_task, context_page_task)
+            if new_page is not None and not new_page.is_closed():
+                with suppress(Exception):
+                    await new_page.wait_for_load_state("domcontentloaded", timeout=8000)
+                browser_session.set_active_page(new_page)
+            else:
+                with suppress(Exception):
+                    await page.wait_for_load_state("domcontentloaded", timeout=3000)
+                if page.url == old_page_url:
+                    with suppress(Exception):
+                        await page.wait_for_url(lambda url: url != old_page_url, timeout=3000)
         finally:
-            if not popup_task.done():
-                popup_task.cancel()
+            _cancel_task(popup_task)
+            if context_page_task is not None:
+                _cancel_task(context_page_task)
+
+        active_page = browser_session.page if browser_session.page is not None else page
+        active_page_url = active_page.url if active_page and not active_page.is_closed() else None
+        active_page_title = ""
+        if active_page and not active_page.is_closed():
+            with suppress(Exception):
+                active_page_title = await active_page.title()
         return ToolResult(
             status="success",
             message="已点击 Browser ref",
-            data={"ref": ref, "snapshot_id": snapshot_id, "url": browser_session.page.url if browser_session.page else None},
+            data={
+                "ref": ref,
+                "snapshot_id": snapshot_id,
+                "url": active_page_url,
+                "opened_new_page": active_page is not page,
+                "clicked_ref": ref,
+                "clicked_href": clicked_href,
+                "clicked_name": clicked_name,
+                "clicked_text": clicked_text,
+                "old_page_url": old_page_url,
+                "active_page_url": active_page_url,
+                "active_page_title": active_page_title,
+            },
         )
     except Exception as exc:
         return ToolResult(
@@ -239,3 +277,32 @@ def _page_closed_result() -> ToolResult:
             "suggestion": "请重新执行 browser_open 启动受控浏览器页面",
         },
     )
+
+
+async def _wait_for_new_page(page, popup_task: asyncio.Task, context_page_task: asyncio.Task | None):
+    tasks = [popup_task]
+    if context_page_task is not None:
+        tasks.append(context_page_task)
+
+    deadline = asyncio.get_running_loop().time() + 5
+    pending = set(tasks)
+    while pending:
+        timeout = max(0, deadline - asyncio.get_running_loop().time())
+        if timeout <= 0:
+            return None
+        done, pending = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            return None
+        for task in done:
+            try:
+                new_page = task.result()
+            except Exception:
+                continue
+            if new_page is not None and new_page is not page:
+                return new_page
+    return None
+
+
+def _cancel_task(task: asyncio.Task) -> None:
+    if not task.done():
+        task.cancel()

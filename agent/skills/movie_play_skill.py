@@ -225,22 +225,37 @@ class MoviePlaySkill(BaseSkill):
         if self._domain_error():
             await self._complete_internal_error(ctx, state, "DOMAIN_REDIRECT_BLOCKED", "点击视频后跳转到了非白名单域名", data, click_result.data, 6)
             return
+        active_page_url = click_result.data.get("active_page_url") or click_result.data.get("url") or self._current_url()
+        data["video_click"] = click_result.data
+        data["active_page_url_after_click"] = active_page_url
         state.checkpoint = "VIDEO_RESULT_CLICKED"
-        await state.step(8, "打开视频页面", "done", "已点击第一个相关视频")
+        await state.step(8, "打开视频页面", "done", f"已点击第一个相关视频，当前页面：{active_page_url}")
 
         video_snapshot = await state.tool("browser_snapshot", browser_snapshot())
         if await self._maybe_circuit_break(ctx, state, data):
             return
-        if video_snapshot.status != "success" or not self._is_video_url(self._current_url()):
+        snapshot_url = (video_snapshot.data or {}).get("url") or self._current_url()
+        active_page_url = snapshot_url or active_page_url
+        data["active_page_url_after_snapshot"] = active_page_url
+        if video_snapshot.status != "success" or not self._is_video_url(active_page_url):
             await asyncio.sleep(2)
             video_snapshot = await state.tool("browser_snapshot", browser_snapshot())
             if await self._maybe_circuit_break(ctx, state, data):
                 return
-        if video_snapshot.status != "success" or not self._is_video_url(self._current_url()):
-            await self._complete_internal_error(ctx, state, "VIDEO_PAGE_LOAD_TIMEOUT", "视频页未在预期时间内加载", data, video_snapshot.data, 7)
+            snapshot_url = (video_snapshot.data or {}).get("url") or self._current_url()
+            active_page_url = snapshot_url or active_page_url
+            data["active_page_url_after_retry_snapshot"] = active_page_url
+        if video_snapshot.status != "success" or not self._is_video_url(active_page_url):
+            detail = {
+                **(video_snapshot.data or {}),
+                "active_page_url": active_page_url,
+                "click_result": click_result.data,
+                "detail": "点击结果后未切换到视频详情页",
+            }
+            await self._complete_internal_error(ctx, state, "VIDEO_PAGE_LOAD_TIMEOUT", "点击结果后未切换到视频详情页", data, detail, 7)
             return
         state.current_snapshot_id = video_snapshot.data.get("snapshot_id")
-        data["video_url"] = video_snapshot.data.get("url") or self._current_url()
+        data["video_url"] = active_page_url
         data["video_title"] = video_snapshot.data.get("title")
         state.checkpoint = "VIDEO_PAGE_LOADED"
         await state.step(9, "识别视频页", "done", "已进入视频页并生成 snapshot")
@@ -274,29 +289,17 @@ class MoviePlaySkill(BaseSkill):
             observation = ctx.reporter.build_observation(data=data)
             await ctx.reporter.send_task_complete(
                 status="success",
-                message="已搜索并播放相关视频",
+                message="已打开视频页，可能需要用户手动播放或登录",
                 final_observation=observation,
                 total_steps=state.step_updates,
             )
             return
 
-        internal_code = (play_result.error or {}).get("internal_code")
-        if internal_code in {"VIDEO_PLAY_FAILED_NOT_INTERACTABLE", "VIDEO_PLAY_FAILED_VIDEO_NOT_FOUND", "VIDEO_PLAY_FAILED_TIMEOUT"}:
-            await state.step(10, "任务完成", "warning", "已打开相关视频页面，可能需要用户手动点击播放")
-            observation = ctx.reporter.build_observation(data=data, error=play_result.error)
-            await ctx.reporter.send_task_complete(
-                status="success",
-                message="已打开相关视频页面，可能需要用户手动点击播放",
-                final_observation=observation,
-                total_steps=state.step_updates,
-            )
-            return
-
-        await state.step(10, "任务完成", "warning", "已打开相关视频页面，可能需要用户手动点击播放")
+        await state.step(10, "任务完成", "warning", "已打开视频页，可能需要用户手动播放或登录")
         observation = ctx.reporter.build_observation(data=data, error=play_result.error)
         await ctx.reporter.send_task_complete(
             status="success",
-            message="已打开相关视频页面，可能需要用户手动点击播放",
+            message="已打开视频页，可能需要用户手动播放或登录",
             final_observation=observation,
             total_steps=state.step_updates,
         )
@@ -513,51 +516,53 @@ class MoviePlaySkill(BaseSkill):
         return None
 
     def _find_first_video_ref(self, snapshot_data: dict[str, Any]) -> dict[str, Any] | None:
-        excluded_tokens = (
-            "广告",
-            "直播",
-            "番剧",
-            "会员购",
-            "登录",
-            "下载",
-            "app",
-            "支付",
-            "评论",
-            "弹幕",
-            "首页",
-            "动态",
-        )
         excluded_hrefs = (
-            "cm.bilibili.com",
-            "live.bilibili.com",
             "account.bilibili.com",
-            "app.bilibili.com",
+            "space.bilibili.com",
             "show.bilibili.com",
-            "/anime/",
-            "/tv/",
-            "/variety/",
-            "/documentary/",
+            "app.bilibili.com",
+            "live.bilibili.com",
+            "manga.bilibili.com",
+            "game.bilibili.com",
         )
-        for item in snapshot_data.get("refs_preview") or []:
+        excluded_tokens = (
+            "客服",
+            "顶部",
+            "分页",
+            "大会员",
+            "下载客户端",
+            "广告",
+            "登录",
+            "支付",
+        )
+        video_candidates: list[tuple[int, int, dict[str, Any]]] = []
+        bangumi_candidates: list[tuple[int, int, dict[str, Any]]] = []
+        for index, item in enumerate(snapshot_data.get("refs_preview") or []):
             role = str(item.get("role") or "").lower()
             href = str(item.get("href") or "")
-            haystack = " ".join(str(item.get(key) or "") for key in ("name", "text", "href")).lower()
-            if role not in {"link", "button", "clickable"}:
+            name = str(item.get("name") or "")
+            text = str(item.get("text") or "")
+            haystack = " ".join((name, text, href)).lower()
+            if role != "link":
                 continue
             if not item.get("visible") or not item.get("enabled") or not item.get("interactable"):
                 continue
             href_lower = href.lower()
             if any(token in href_lower for token in excluded_hrefs):
                 continue
-            is_video_href = "/video/" in href_lower or "bv" in href_lower
-            if is_video_href:
-                return item
             if any(token in haystack for token in excluded_tokens):
                 continue
-            if "/movie/" in href_lower:
-                continue
-            if "/video/" in haystack:
-                return item
+            if "/video/" in href_lower or "bv" in href_lower:
+                video_candidates.append((self._score_video_candidate(item), -index, item))
+            elif "/bangumi/play" in href_lower:
+                bangumi_candidates.append((self._score_video_candidate(item), -index, item))
+
+        if video_candidates:
+            video_candidates.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+            return video_candidates[0][2]
+        if bangumi_candidates:
+            bangumi_candidates.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+            return bangumi_candidates[0][2]
         return None
 
     def _search_failure_detail(self, snapshot_data: dict[str, Any]) -> dict[str, Any]:
@@ -596,7 +601,28 @@ class MoviePlaySkill(BaseSkill):
 
     def _is_video_url(self, url: str) -> bool:
         normalized = (url or "").lower()
-        return "/video/" in normalized or "/bv" in normalized or "bvid=" in normalized
+        return "/video/" in normalized or "/bv" in normalized or "bv" in normalized or "/bangumi/play" in normalized
+
+    def _score_video_candidate(self, item: dict[str, Any]) -> int:
+        name = str(item.get("name") or "")
+        text = str(item.get("text") or "")
+        label = (name or text).strip()
+        label_lower = label.lower()
+        score = 0
+        if name.strip():
+            score += 8
+        if 6 <= len(label) <= 80:
+            score += 8
+        if any(token in label_lower for token in ("播放", "弹幕", "时长", "观看", "view", "views")):
+            score -= 6
+        if any(char in label for char in ("《", "》", "：", "！", "?", "？", "-", "_")):
+            score += 2
+        if len(label) <= 5:
+            score -= 8
+        box = item.get("bounding_box") or {}
+        if int(box.get("w") or 0) >= 120:
+            score += 2
+        return score
 
     def _horizontal_distance(self, left_box: dict[str, Any], right_box: dict[str, Any]) -> int:
         left_x = int(left_box.get("x") or 0)

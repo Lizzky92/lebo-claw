@@ -11,8 +11,15 @@ class BrowserSession:
         self.browser: Any = None
         self.context: Any = None
         self.page: Any = None
+        self.active_page: Any = None
+        self.current_page: Any = None
         self.ref_store = BrowserRefStore()
         self.restart_fail_count = 0
+
+    def set_active_page(self, page: Any) -> None:
+        self.page = page
+        self.active_page = page
+        self.current_page = page
 
     async def ensure_started(self) -> None:
         if self.playwright is None or self.browser is None or self.context is None or self.page is None:
@@ -34,7 +41,7 @@ class BrowserSession:
             self.playwright = await async_playwright().start()
             self.browser = await self.playwright.chromium.launch(headless=False)
             self.context = await self.browser.new_context()
-            self.page = await self.context.new_page()
+            self.set_active_page(await self.context.new_page())
             self.restart_fail_count = 0
         except Exception:
             await self.close()
@@ -88,6 +95,8 @@ class BrowserSession:
         self.browser = None
         self.context = None
         self.page = None
+        self.active_page = None
+        self.current_page = None
 
 
 browser_session = BrowserSession()
