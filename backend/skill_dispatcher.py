@@ -37,7 +37,13 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
     skill_name = "Dummy_Skill"
     params = {}
 
-    if _contains_meeting_intent(cleaned):
+    if "测试桌面" in cleaned or "桌面自动化" in cleaned or "desktopsmoke" in cleaned:
+        skill_name = "DesktopSmokeTestSkill"
+        params = {"app_name": "notepad", "text": "LEBO CLAW desktop smoke test"}
+    elif "识别腾讯会议" in cleaned or "腾讯会议窗口" in cleaned or "探测腾讯会议" in cleaned:
+        skill_name = "TencentMeetingProbeSkill"
+        params = {"app_name": "tencent_meeting"}
+    elif _contains_meeting_intent(cleaned):
         skill_name = "UnsupportedTargetSkill"
         params = {"target": "meeting", "planned_phase": "Phase 6"}
     elif explicit_url:
@@ -55,14 +61,14 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
     elif "必应" in cleaned or "bing" in cleaned:
         skill_name = "OpenUrlSkill"
         params = {"url": "https://www.bing.com"}
-    elif "记事本" in cleaned or "notepad" in cleaned:
-        skill_name = "OpenAppSkill"
+    elif "识别记事本" in cleaned or "打开记事本" in cleaned or "notepad" in cleaned:
+        skill_name = "DesktopOpenAppSkill"
         params = {"app_name": "notepad"}
-    elif "计算器" in cleaned or "calc" in cleaned or "calculator" in cleaned:
-        skill_name = "OpenAppSkill"
+    elif "识别计算器" in cleaned or "打开计算器" in cleaned or "calc" in cleaned or "calculator" in cleaned:
+        skill_name = "DesktopOpenAppSkill"
         params = {"app_name": "calc"}
-    elif "画图" in cleaned or "paint" in cleaned or "mspaint" in cleaned:
-        skill_name = "OpenAppSkill"
+    elif "识别画图" in cleaned or "打开画图" in cleaned or "paint" in cleaned or "mspaint" in cleaned:
+        skill_name = "DesktopOpenAppSkill"
         params = {"app_name": "mspaint"}
     elif "电脑状态" in cleaned or "系统状态" in cleaned or "查看状态" in cleaned:
         skill_name = "SystemStatusSkill"
@@ -89,8 +95,8 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
         "task_id": task_id,
         "skill_name": skill_name,
         "params": params,
-        "observation_level": "light",
-        "timeout_ms": 90000 if skill_name == "Movie_Play_Skill" else 60000,
+        "observation_level": "full" if skill_name in {"DesktopOpenAppSkill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill"} else "light",
+        "timeout_ms": 90000 if skill_name in {"Movie_Play_Skill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill"} else 60000,
     }
 
 

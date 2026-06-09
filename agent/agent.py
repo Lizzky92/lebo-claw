@@ -8,7 +8,7 @@ from websocket_client import AgentWebSocketClient
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="LEBO CLAW Phase 1 Windows Agent")
+    parser = argparse.ArgumentParser(description="LEBO CLAW Phase 5 Windows Agent")
     parser.add_argument(
         "--gateway",
         required=True,

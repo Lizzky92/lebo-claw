@@ -21,7 +21,7 @@ class UnsupportedTargetSkill(BaseSkill):
         )
 
         error = {
-            "code": "TARGET_NOT_SUPPORTED_IN_PHASE2",
+            "code": "TARGET_NOT_SUPPORTED_IN_PHASE5",
             "detail": detail,
             "suggestion": suggestion,
         }
@@ -47,5 +47,5 @@ class UnsupportedTargetSkill(BaseSkill):
         if target == "movie_play":
             return "请尝试“搜索一部热门电影并播放相关视频”"
         if target == "meeting":
-            return "请在 Phase 5 / Phase 6 实现 Desktop Tools 与 Meeting Skills 后再支持"
+            return "Desktop Tools 已在 Phase 5 提供观察基建；会议加入 / 创建将在 Phase 6 实现"
         return f"请在 {planned_phase} 实现对应 Tool 与 Skill 后再支持"

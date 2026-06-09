@@ -85,6 +85,20 @@ class AgentWebSocketClient:
                     self.core.execute_reserved_skill_call(message, self, start_time_perf)
                 )
                 task.add_done_callback(self._log_background_task_result)
+            elif message.get("type") == "tool_call":
+                task_id = message.get("task_id")
+                if not task_id:
+                    print(f"[agent] tool_call without task_id ignored: {message}")
+                    continue
+                if not self.core.reserve_task(task_id):
+                    busy_task = asyncio.create_task(self.core.reject_busy(message, self))
+                    busy_task.add_done_callback(self._log_background_task_result)
+                    continue
+                start_time_perf = time.perf_counter()
+                task = asyncio.create_task(
+                    self.core.execute_reserved_tool_call(message, self, start_time_perf)
+                )
+                task.add_done_callback(self._log_background_task_result)
             elif message.get("type") == "human_response":
                 handled = self.core.handle_human_response(message)
                 print(f"[agent] human_response handled={handled} task_id={message.get('task_id')}")

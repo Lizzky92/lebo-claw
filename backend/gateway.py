@@ -116,6 +116,19 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
         await broadcast_mobile(message)
         return
 
+    if message_type == "tool_result":
+        task_id = message.get("task_id")
+        if task_id:
+            session_manager.update_task(
+                task_id,
+                "WAITING_AGENT_RESULT",
+                message=message.get("message"),
+                event=message,
+            )
+        print(f"[gateway] tool_result: {json.dumps(message, ensure_ascii=False)}")
+        await broadcast_mobile(message)
+        return
+
     if message_type == "circuit_breaker":
         task_id = message.get("task_id")
         if task_id:

@@ -189,7 +189,8 @@ button:disabled {
   font-size: 12px;
 }
 
-.browser-summary {
+.browser-summary,
+.desktop-summary {
   display: grid;
   gap: 6px;
   border: 1px solid #bfdbfe;
@@ -198,6 +199,24 @@ button:disabled {
   background: #eff6ff;
   color: var(--blue-strong);
   font-size: 13px;
+}
+
+.desktop-summary {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #14532d;
+}
+
+.phase-note {
+  color: var(--muted);
+}
+
+.screenshot-thumb {
+  width: 100%;
+  max-width: 640px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: white;
 }
 
 .human-card {

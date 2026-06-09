@@ -1,13 +1,13 @@
-# LEBO CLAW / 龙虾脑 Phase 4 MVP
+# LEBO CLAW / 龙虾脑 Phase 5 MVP
 
-LEBO CLAW / 龙虾脑 是一个跨屏 AI 电脑助手 Demo。Phase 4 在 Phase 1-3 通信闭环、基础执行框架和 Playwright Browser Tools 之上，新增 `Movie_Play_Skill`：手机网页端创建任务，后端按规则下发 Skill，Windows Agent 打开 B 站，使用 `browser_snapshot` / ref 主链路搜索热门电影预告片，点击第一个安全视频结果，并尝试播放验证。
+LEBO CLAW / 龙虾脑 是一个跨屏 AI 电脑助手 Demo。Phase 5 在 Phase 1-4 通信闭环、基础执行框架、Playwright Browser Tools 和 `Movie_Play_Skill` 之上，新增 Desktop Tools / UIAutomation / `desktop_snapshot` / desktop `ref_map`。Phase 5 只完成桌面工具基建和控件观察，不会加入或创建腾讯会议；Phase 6 才会实现 `Meeting_Join_Skill` 和 `Meeting_Create_Quick_Skill`。
 
 ## 架构说明
 
 - 手机网页端：输入任务、展示 Agent 状态、展示步骤、展示 `final_observation` 和 `error.code`。
 - 后端云端大脑：维护内存任务状态，通过简单规则分发 Skill，不接入 LLM。
 - Windows Agent：轻量无状态执行端，只接收 `skill_call`，执行确定性 Skill 和 Tool。
-- Tool 层：包含 Phase 2 系统工具、Phase 3 Browser Tools，以及 Phase 4 `browser_try_play_video`；仍不包含桌面 UI 自动化、腾讯会议控制或 LLM。
+- Tool 层：包含 Phase 2 系统工具、Phase 3 Browser Tools、Phase 4 `browser_try_play_video`，以及 Phase 5 Desktop Tools；仍不包含腾讯会议业务控制或 LLM。
 
 ## 目录结构
 
@@ -24,7 +24,8 @@ lebo-claw/
 │   ├── websocket_client.py
 │   ├── skill_registry.py
 │   ├── tools/
-│   │   └── browser/
+│   │   ├── browser/
+│   │   └── desktop/
 │   └── skills/
 ├── frontend/
 │   ├── index.html
@@ -41,6 +42,8 @@ cd lebo-claw
 pip install -r requirements.txt
 python -m playwright install chromium
 ```
+
+Windows 桌面自动化依赖包含 `pywinauto`、`comtypes`、`Pillow`、`psutil`。Desktop Tools 必须在 Windows 环境运行，建议 Python 3.10 或 3.11；如果目标应用以管理员权限运行，普通权限 Agent 可能返回 `PERMISSION_DENIED`。
 
 ## 启动后端
 
@@ -106,6 +109,16 @@ http://电脑局域网IP:8000
 - `ToolResult` 继续统一使用 `status="success"` / `status="failed"`，不返回 Python 层 `ok` 字段。
 - B 站白名单包含 `www.bilibili.com`、`search.bilibili.com`、`m.bilibili.com`。
 
+## Phase 5 新增能力
+
+- 新增 `agent/tools/desktop/`：`desktop_launch_app`、`desktop_list_windows`、`desktop_wait_for_window`、`desktop_activate_window`、`desktop_snapshot`、`desktop_print_control_identifiers`、`desktop_click_ref`、`desktop_type_ref`、`desktop_get_text_ref`、`desktop_wait_for_control`、`desktop_close_popup`、`desktop_find_control`。
+- `desktop_snapshot` 使用 `dsnap-xxxx`，Desktop ref 使用 `dref_xxx`，并在新 snapshot 后让旧 ref 失效；Browser 的 `bsnap/bref` 链路不受影响。
+- 默认使用 pywinauto `backend="uia"`，必要时受控 fallback 到 `backend="win32"`，并在 `data.desktop.fallbacks` 记录。
+- 新增 `DesktopOpenAppSkill`：启动或激活白名单桌面应用并返回控件摘要。
+- 新增 `DesktopSmokeTestSkill`：打开记事本，执行 `desktop_snapshot -> ref_map -> desktop_type_ref -> desktop_get_text_ref -> desktop_snapshot`。
+- 新增 `TencentMeetingProbeSkill`：只启动/激活/观察腾讯会议窗口，返回 `meeting_candidates`；不点击“加入会议”，不点击“快速会议”，不输入会议码。
+- `desktop_find_control` 仅允许云端 `tool_call` 单步探测，Skill 内部禁止调用。
+
 ## 支持的手机端输入示例
 
 ```text
@@ -114,6 +127,7 @@ http://电脑局域网IP:8000
 打开必应
 打开 bing
 打开记事本
+打开记事本并识别控件
 打开计算器
 打开画图
 查看电脑状态
@@ -121,6 +135,8 @@ http://电脑局域网IP:8000
 测试浏览器搜索
 搜索一部热门电影并播放相关视频
 帮我播放热门电影预告片
+测试桌面自动化
+识别腾讯会议窗口
 加入腾讯会议，会议码1234
 创建一个腾讯会议
 随便输入一句话（应走 Dummy_Skill）
@@ -135,13 +151,15 @@ http://电脑局域网IP:8000
 5. 手机网页端应显示 Windows Agent 已连接。
 6. 输入“打开百度”或“打开 baidu”，Windows 默认浏览器应发起打开百度。
 7. 输入“打开必应”或“打开 bing”，Windows 默认浏览器应发起打开 Bing。
-8. 输入“打开记事本”“打开计算器”“打开画图”，Windows 应发起打开对应白名单应用。
+8. 输入“打开记事本并识别控件”“打开计算器”“打开画图”，Windows 应发起打开对应白名单应用并返回 desktop snapshot 摘要。
 9. 输入“查看电脑状态”，页面应展示基础系统状态，并显示 Agent 正在响应本次状态查询。
 10. 输入“打开哔哩哔哩并识别页面”，Chromium 应打开 B 站并返回 `snapshot_id`、`ref_count`、`refs_preview`。
 11. 输入“测试浏览器搜索”，应打开 B 站、找到搜索框 ref、输入“热门电影预告片”、按 Enter，并返回搜索结果页 snapshot；不会点击视频。
 12. 输入“搜索一部热门电影并播放相关视频”，Chromium 应打开 B 站、输入“热门电影预告片”、进入搜索结果页、点击第一个安全视频结果、进入视频页并尝试播放验证。
-13. 输入“加入腾讯会议，会议码1234”或“创建一个腾讯会议”，页面应说明该能力将在 Phase 6 实现。
-14. 随便输入一句话，应继续走 `Dummy_Skill` 并完成 Phase 1 风格模拟闭环。
+13. 输入“测试桌面自动化”，Windows Agent 应打开或激活记事本，返回 `snapshot_id`、`ref_count`、`refs_preview`，并输入固定测试文本。
+14. 输入“识别腾讯会议窗口”，Agent 只返回腾讯会议窗口控件摘要和候选控件，不加入、不创建、不输入会议码。
+15. 输入“加入腾讯会议，会议码1234”或“创建一个腾讯会议”，页面应说明该能力将在 Phase 6 实现。
+16. 随便输入一句话，应继续走 `Dummy_Skill` 并完成 Phase 1 风格模拟闭环。
 
 ## Phase 4 验证
 
@@ -179,10 +197,7 @@ python agent/agent.py --gateway ws://127.0.0.1:8000/ws/agent
 当前尚未实现：
 
 - 真实腾讯会议控制
-- pywinauto
-- UIAutomation
 - 截图识别
-- Desktop 控件 ref_map
 - LLM 任务规划
 - 多 Agent 调度
 - 数据库持久化

@@ -8,6 +8,20 @@ from typing import Any
 
 from skill_registry import get_skill, list_skill_names
 from skills.context import EventReporter, SkillContext
+from tools.desktop.desktop_debug import desktop_print_control_identifiers
+from tools.desktop.desktop_snapshot import desktop_snapshot
+from tools.desktop.desktop_tools import (
+    desktop_activate_window,
+    desktop_click_ref,
+    desktop_close_popup,
+    desktop_find_control,
+    desktop_get_text_ref,
+    desktop_launch_app,
+    desktop_list_windows,
+    desktop_type_ref,
+    desktop_wait_for_control,
+    desktop_wait_for_window,
+)
 
 
 class AgentCore:
@@ -36,6 +50,18 @@ class AgentCore:
                 "browser_verify_url_contains",
                 "browser_verify_title_exists",
                 "browser_try_play_video",
+                "desktop_launch_app",
+                "desktop_list_windows",
+                "desktop_wait_for_window",
+                "desktop_activate_window",
+                "desktop_snapshot",
+                "desktop_print_control_identifiers",
+                "desktop_click_ref",
+                "desktop_type_ref",
+                "desktop_get_text_ref",
+                "desktop_wait_for_control",
+                "desktop_close_popup",
+                "desktop_find_control",
             ],
             "max_steps_per_task": 20,
         }
@@ -188,3 +214,67 @@ class AgentCore:
             )
         finally:
             self.release_task(task_id)
+
+    async def execute_reserved_tool_call(
+        self, message: dict[str, Any], websocket_client: Any, start_time_perf: float
+    ) -> None:
+        task_id = message.get("task_id") or ""
+        call_id = message.get("call_id") or ""
+        tool_name = message.get("tool_name") or ""
+        params = message.get("params") or {}
+        tool_map = {
+            "desktop_launch_app": desktop_launch_app,
+            "desktop_list_windows": desktop_list_windows,
+            "desktop_wait_for_window": desktop_wait_for_window,
+            "desktop_activate_window": desktop_activate_window,
+            "desktop_snapshot": desktop_snapshot,
+            "desktop_print_control_identifiers": desktop_print_control_identifiers,
+            "desktop_click_ref": desktop_click_ref,
+            "desktop_type_ref": desktop_type_ref,
+            "desktop_get_text_ref": desktop_get_text_ref,
+            "desktop_wait_for_control": desktop_wait_for_control,
+            "desktop_close_popup": desktop_close_popup,
+            "desktop_find_control": desktop_find_control,
+        }
+        reporter = EventReporter(websocket_client, task_id, tool_name, start_time_perf)
+        tool = tool_map.get(tool_name)
+        if tool is None:
+            result = {
+                "status": "failed",
+                "message": "未知 Tool，无法执行",
+                "data": {},
+                "error": {
+                    "code": "TOOL_NOT_FOUND",
+                    "detail": f"未知 tool_name={tool_name}",
+                    "suggestion": "请检查云端 tool_call 是否在 Agent capabilities 中",
+                },
+            }
+        else:
+            try:
+                value = tool(**params)
+                value = await value if hasattr(value, "__await__") else value
+                result = value.to_dict()
+            except Exception as exc:
+                result = {
+                    "status": "failed",
+                    "message": "Tool 执行异常",
+                    "data": {},
+                    "error": {
+                        "code": "SKILL_EXECUTION_ERROR",
+                        "internal_code": "TOOL_EXECUTION_ERROR",
+                        "detail": repr(exc),
+                        "suggestion": "请查看 Agent 日志并检查 Tool 实现",
+                    },
+                }
+        await websocket_client.send_json(
+            {
+                "type": "tool_result",
+                "task_id": task_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                **result,
+                "timestamp": int(time.time() * 1000),
+                "total_duration_ms": reporter.get_total_duration_ms(),
+            }
+        )
+        self.release_task(task_id)

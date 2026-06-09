@@ -62,6 +62,19 @@ function appendTimeline(message, kind = 'info', details = {}) {
       content.appendChild(browserSummary);
     }
 
+    const desktopSummary = buildDesktopSummary(details.observation);
+    if (desktopSummary) {
+      content.appendChild(desktopSummary);
+    }
+
+    if (details.observation.screenshot_thumbnail) {
+      const image = document.createElement('img');
+      image.className = 'screenshot-thumb';
+      image.alt = 'Windows desktop snapshot';
+      image.src = details.observation.screenshot_thumbnail;
+      content.appendChild(image);
+    }
+
     const pre = document.createElement('pre');
     pre.textContent = JSON.stringify(details.observation, null, 2);
     content.appendChild(pre);
@@ -156,6 +169,72 @@ function buildBrowserSummary(observation) {
   return summary;
 }
 
+function buildDesktopSummary(observation) {
+  const desktop = observation?.data?.desktop;
+  if (!desktop) {
+    return null;
+  }
+
+  const summary = document.createElement('div');
+  summary.className = 'desktop-summary';
+
+  const fields = [
+    ['active_window_title', observation.active_window_title],
+    ['window_title', desktop.window_title],
+    ['snapshot_id', desktop.snapshot_id],
+    ['ref_count', desktop.ref_count],
+    ['backend', desktop.backend],
+  ];
+
+  fields.forEach(([label, value]) => {
+    if (value === undefined || value === null || value === '') {
+      return;
+    }
+    const row = document.createElement('div');
+    row.textContent = `${label}: ${value}`;
+    summary.appendChild(row);
+  });
+
+  if (Array.isArray(desktop.refs_preview) && desktop.refs_preview.length > 0) {
+    const title = document.createElement('strong');
+    title.textContent = 'refs_preview';
+    summary.appendChild(title);
+
+    const refs = document.createElement('ol');
+    refs.className = 'refs-preview';
+    desktop.refs_preview.slice(0, 8).forEach((ref) => {
+      const item = document.createElement('li');
+      item.textContent = `${ref.ref} ${ref.control_type || '-'} / ${ref.name || '-'} / editable=${ref.editable} / interactable=${ref.interactable}`;
+      refs.appendChild(item);
+    });
+    summary.appendChild(refs);
+  }
+
+  if (Array.isArray(desktop.meeting_candidates) && desktop.meeting_candidates.length > 0) {
+    const title = document.createElement('strong');
+    title.textContent = '腾讯会议候选控件（Phase 5 仅观察）';
+    summary.appendChild(title);
+
+    const candidates = document.createElement('ol');
+    candidates.className = 'refs-preview';
+    desktop.meeting_candidates.slice(0, 8).forEach((candidate) => {
+      const item = document.createElement('li');
+      item.textContent = `${candidate.ref} / ${candidate.control_type} / ${candidate.name || '-'} / ${candidate.candidate_type} / confidence=${candidate.confidence}`;
+      candidates.appendChild(item);
+    });
+    summary.appendChild(candidates);
+  }
+
+  if (desktop.phase_boundary) {
+    const note = document.createElement('div');
+    note.className = 'phase-note';
+    note.textContent = desktop.phase_boundary;
+    summary.appendChild(note);
+  }
+
+  return summary;
+}
+
 function setAgentStatus(status, agentId) {
   agentOnline = status === 'online';
   agentDot.className = `status-dot ${agentOnline ? 'online' : 'offline'}`;
@@ -213,6 +292,26 @@ function connectMobileSocket() {
         observation,
         errorCode,
         internalCode,
+      });
+      return;
+    }
+
+    if (message.type === 'tool_result') {
+      statusBox.textContent = message.status === 'success' ? 'Tool 调用完成' : 'Tool 调用失败';
+      appendTimeline(message.message, message.status === 'success' ? 'success' : 'failed', {
+        skill_name: message.tool_name,
+        status: message.status,
+        timestamp: message.timestamp,
+        observation: {
+          level: 'full',
+          screenshot_thumbnail: message.observation?.screenshot_thumbnail || null,
+          active_window_title: message.observation?.active_window_title || null,
+          data: message.data || {},
+          error: message.error || null,
+          timestamp: message.timestamp,
+        },
+        errorCode: message.error?.code,
+        internalCode: message.error?.internal_code,
       });
       return;
     }
