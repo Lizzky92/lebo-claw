@@ -118,6 +118,7 @@ http://电脑局域网IP:8000
 - 新增 `DesktopSmokeTestSkill`：打开记事本，执行 `desktop_snapshot -> ref_map -> desktop_type_ref -> desktop_get_text_ref -> desktop_snapshot`。
 - 新增 `TencentMeetingProbeSkill`：只启动/激活/观察腾讯会议窗口，返回 `meeting_candidates`；不点击“加入会议”，不点击“快速会议”，不输入会议码。
 - `desktop_find_control` 仅允许云端 `tool_call` 单步探测，Skill 内部禁止调用。
+- `task_complete.total_steps` 表示逻辑步骤数，`step_events_count` 表示实际发送的 `step_update` 事件数量。
 
 ## 支持的手机端输入示例
 

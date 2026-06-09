@@ -106,6 +106,7 @@ class DesktopSmokeTestSkill(BaseSkill):
         final_data["typed_text"] = text
         final_data["read_text"] = text_result.data.get("text")
         desktop = final_data.get("desktop") or {}
+        desktop["summary"] = self._summary(desktop)
         observation = ctx.reporter.build_observation(
             data=final_data,
             screenshot_thumbnail=final_snapshot.observation.get("screenshot_thumbnail"),
@@ -137,6 +138,20 @@ class DesktopSmokeTestSkill(BaseSkill):
             candidates.append((area, control))
         candidates.sort(key=lambda item: item[0], reverse=True)
         return candidates[0][1] if candidates else None
+
+    def _summary(self, desktop: dict[str, Any]) -> dict[str, Any]:
+        controls = desktop.get("controls") or []
+        return {
+            "backend": desktop.get("backend"),
+            "snapshot_id": desktop.get("snapshot_id"),
+            "ref_count": desktop.get("ref_count", len(controls)),
+            "controls_count": len(controls),
+            "controls_truncated": bool(desktop.get("controls_truncated")),
+            "fallbacks_count": len(desktop.get("fallbacks") or []),
+            "editable_refs_count": sum(1 for control in controls if control.get("editable")),
+            "interactable_refs_count": sum(1 for control in controls if control.get("interactable")),
+            "password_refs_count": sum(1 for control in controls if control.get("is_password")),
+        }
 
     async def _step(self, ctx: SkillContext, index: int, total: int, name: str, message: str, result_or_coro) -> ToolResult:
         await ctx.reporter.send_step_update(

@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from logger_utils import log_event
 from skill_dispatcher import build_skill_call
 from session_manager import session_manager
 
@@ -64,6 +65,12 @@ async def send_human_response(task_id: str, selected_option: str, user_note: str
         "resume_policy": "cancel" if selected_option == "cancel" else "from_resume_point",
     }
     await gateway_state.agent_ws.send_json(payload)
+    session_manager.update_task(
+        task_id,
+        "CANCELLED" if selected_option == "cancel" else "RESUMING",
+        message="用户取消任务" if selected_option == "cancel" else "用户已确认，正在恢复任务",
+        event=payload,
+    )
     print(f"[gateway] forwarded human_response task_id={task_id} selected_option={selected_option}")
     return payload
 
@@ -74,7 +81,7 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
     if message_type == "register":
         gateway_state.agent_id = message.get("agent_id")
         gateway_state.agent_status = "online"
-        print(f"[gateway] Agent register: {json.dumps(message, ensure_ascii=False)}")
+        log_event("[gateway] Agent register", message)
         await broadcast_mobile(
             {
                 "type": "agent_status",
@@ -86,7 +93,7 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
 
     if message_type == "heartbeat":
         gateway_state.agent_status = message.get("status", "online")
-        print(f"[gateway] heartbeat: {json.dumps(message, ensure_ascii=False)}")
+        log_event("[gateway] heartbeat", message)
         return
 
     if message_type == "step_update":
@@ -98,13 +105,18 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
                 message=message.get("message"),
                 event=message,
             )
-        print(f"[gateway] step_update: {json.dumps(message, ensure_ascii=False)}")
+        log_event("[gateway] step_update", message)
         await broadcast_mobile(message)
         return
 
     if message_type == "task_complete":
         task_id = message.get("task_id")
-        status = "COMPLETED" if message.get("status") == "success" else "FAILED"
+        if message.get("status") == "success":
+            status = "COMPLETED"
+        elif message.get("status") == "cancelled":
+            status = "CANCELLED"
+        else:
+            status = "FAILED"
         if task_id:
             session_manager.update_task(
                 task_id,
@@ -112,7 +124,7 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
                 message=message.get("message"),
                 event=message,
             )
-        print(f"[gateway] task_complete: {json.dumps(message, ensure_ascii=False)}")
+        log_event("[gateway] task_complete", message)
         await broadcast_mobile(message)
         return
 
@@ -125,7 +137,7 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
                 message=message.get("message"),
                 event=message,
             )
-        print(f"[gateway] tool_result: {json.dumps(message, ensure_ascii=False)}")
+        log_event("[gateway] tool_result", message)
         await broadcast_mobile(message)
         return
 
@@ -138,6 +150,7 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
                 message=message.get("reason", "任务已触发熔断，等待人工确认"),
                 event=message,
             )
+        log_event("[gateway] circuit_breaker", message)
         await broadcast_mobile(message)
         return
 
@@ -150,11 +163,11 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
                 message=message.get("message", "任务等待人工确认"),
                 event=message,
             )
-        print(f"[gateway] human_confirmation_required: {json.dumps(message, ensure_ascii=False)}")
+        log_event("[gateway] human_confirmation_required", message)
         await broadcast_mobile(message)
         return
 
-    print(f"[gateway] unhandled agent message: {json.dumps(message, ensure_ascii=False)}")
+    log_event("[gateway] unhandled agent message", message)
 
 
 @router.websocket("/ws/agent")

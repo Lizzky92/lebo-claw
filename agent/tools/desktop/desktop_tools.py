@@ -26,8 +26,8 @@ def desktop_launch_app(app_name: str) -> ToolResult:
     return desktop_session.launch_app(app_name)
 
 
-def desktop_list_windows() -> ToolResult:
-    return desktop_session.list_windows()
+def desktop_list_windows(backend: str = "uia") -> ToolResult:
+    return desktop_session.list_windows(backend=backend)
 
 
 async def desktop_wait_for_window(title_contains: str, timeout_ms: int = 15000) -> ToolResult:

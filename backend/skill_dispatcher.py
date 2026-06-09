@@ -22,6 +22,36 @@ MOVIE_CONTENT_WORDS = (
 )
 MOVIE_PLAY_VERBS = ("播放", "观看", "看一下", "给我放", "放")
 MOVIE_SEARCH_VERBS = ("搜索", "搜一下", "搜", "找一下", "找", "打开")
+MEETING_WORDS = ("腾讯会议", "会议")
+MEETING_BUSINESS_KEYWORDS = (
+    "加入",
+    "会议码",
+    "输入会议码",
+    "会议号",
+    "创建",
+    "开一个",
+    "开个",
+    "快速会议",
+    "发起",
+    "预约",
+    "预定",
+    "会议主题",
+    "填写主题",
+    "开会",
+    "马上开会",
+)
+PROBE_MEETING_KEYWORDS = (
+    "探测腾讯会议",
+    "识别腾讯会议",
+    "查找腾讯会议",
+    "查看腾讯会议控件",
+    "检查腾讯会议控件",
+    "识别腾讯会议控件",
+    "查看腾讯会议窗口",
+    "扫描腾讯会议窗口",
+    "腾讯会议控件探测",
+    "腾讯会议窗口探测",
+)
 
 
 def normalize_user_input(user_input: str) -> str:
@@ -40,7 +70,10 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
     if "测试桌面" in cleaned or "桌面自动化" in cleaned or "desktopsmoke" in cleaned:
         skill_name = "DesktopSmokeTestSkill"
         params = {"app_name": "notepad", "text": "LEBO CLAW desktop smoke test"}
-    elif "识别腾讯会议" in cleaned or "腾讯会议窗口" in cleaned or "探测腾讯会议" in cleaned:
+    elif _contains_meeting_business_intent(cleaned):
+        skill_name = "UnsupportedTargetSkill"
+        params = {"target": "meeting", "planned_phase": "Phase 6"}
+    elif _contains_meeting_probe_intent(cleaned):
         skill_name = "TencentMeetingProbeSkill"
         params = {"app_name": "tencent_meeting"}
     elif _contains_meeting_intent(cleaned):
@@ -203,7 +236,32 @@ def _is_generic_movie_keyword(keyword: str) -> bool:
 
 
 def _contains_meeting_intent(cleaned: str) -> bool:
-    return any(token in cleaned for token in ("腾讯会议", "加入会议", "创建会议", "会议码"))
+    meeting_tokens = (
+        "腾讯会议",
+        "加入会议",
+        "入会",
+        "会议码",
+        "会议号",
+        "创建会议",
+        "开一个会议",
+        "开个会议",
+        "快速会议",
+        "预约会议",
+        "预定会议",
+        "预约",
+        "预定",
+    )
+    return any(token in cleaned for token in meeting_tokens)
+
+
+def _contains_meeting_business_intent(cleaned: str) -> bool:
+    if "开会" in cleaned or "马上开会" in cleaned:
+        return True
+    return any(word in cleaned for word in MEETING_WORDS) and any(keyword in cleaned for keyword in MEETING_BUSINESS_KEYWORDS)
+
+
+def _contains_meeting_probe_intent(cleaned: str) -> bool:
+    return any(keyword in cleaned for keyword in PROBE_MEETING_KEYWORDS)
 
 
 def _contains_movie_play_intent(cleaned: str) -> bool:

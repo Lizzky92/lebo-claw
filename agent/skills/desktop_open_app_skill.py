@@ -57,6 +57,7 @@ class DesktopOpenAppSkill(BaseSkill):
             return
 
         desktop = snapshot.data.get("desktop") or {}
+        desktop["summary"] = desktop_summary(desktop)
         observation = ctx.reporter.build_observation(
             data=snapshot.data,
             screenshot_thumbnail=snapshot.observation.get("screenshot_thumbnail"),
@@ -125,3 +126,18 @@ class DesktopOpenAppSkill(BaseSkill):
 
 def desktop_data(result: ToolResult) -> dict[str, Any]:
     return result.data.get("desktop") or {}
+
+
+def desktop_summary(desktop: dict[str, Any]) -> dict[str, Any]:
+    controls = desktop.get("controls") or []
+    return {
+        "backend": desktop.get("backend"),
+        "snapshot_id": desktop.get("snapshot_id"),
+        "ref_count": desktop.get("ref_count", len(controls)),
+        "controls_count": len(controls),
+        "controls_truncated": bool(desktop.get("controls_truncated")),
+        "fallbacks_count": len(desktop.get("fallbacks") or []),
+        "editable_refs_count": sum(1 for control in controls if control.get("editable")),
+        "interactable_refs_count": sum(1 for control in controls if control.get("interactable")),
+        "password_refs_count": sum(1 for control in controls if control.get("is_password")),
+    }

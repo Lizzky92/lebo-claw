@@ -9,9 +9,15 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 AGENT_DIR = ROOT / "agent"
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
+BACKEND_DIR = ROOT / "backend"
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
+from logger_utils import SensitiveDataFilter
+from skill_dispatcher import build_skill_call
+from skills.tencent_meeting_probe_skill import TencentMeetingProbeSkill
 from tools.desktop.desktop_refs import DesktopRef, DesktopRefStore
-from tools.desktop.desktop_security import get_allowed_app, is_password_like
+from tools.desktop.desktop_security import get_allowed_app, is_password_like, resolve_app_executables
 from tools.desktop.desktop_tools import desktop_launch_app, desktop_type_ref
 from tools.tool_result import ToolResult
 
@@ -112,6 +118,189 @@ class Phase5StaticTests(unittest.TestCase):
         text = (AGENT_DIR / "skills" / "tencent_meeting_probe_skill.py").read_text(encoding="utf-8")
         self.assertNotIn("desktop_click_ref", text)
         self.assertNotIn("desktop_type_ref", text)
+
+    def test_phase6_meeting_inputs_are_hard_blocked(self) -> None:
+        inputs = [
+            "加入腾讯会议，会议码1234",
+            "加入会议 1234",
+            "输入会议码1234",
+            "创建一个腾讯会议",
+            "开一个腾讯会议",
+            "快速会议",
+            "马上开会",
+            "开会",
+            "预约一个主题为项目评审的腾讯会议",
+            "预定一个会议",
+            "预约明天下午3点的会议",
+            "搜索一部热门电影并播放相关视频",
+        ]
+        for user_input in inputs:
+            with self.subTest(user_input=user_input):
+                payload = build_skill_call("task-test", user_input)
+                if "电影" in user_input:
+                    self.assertEqual(payload["skill_name"], "Movie_Play_Skill")
+                else:
+                    self.assertEqual(payload["skill_name"], "UnsupportedTargetSkill")
+                    self.assertEqual(payload["params"]["target"], "meeting")
+
+    def test_tencent_probe_inputs_still_route_to_probe(self) -> None:
+        for user_input in (
+            "探测腾讯会议",
+            "识别腾讯会议",
+            "查找腾讯会议",
+            "查看腾讯会议控件",
+            "检查腾讯会议控件",
+            "识别腾讯会议控件",
+            "查看腾讯会议窗口",
+            "扫描腾讯会议窗口",
+            "腾讯会议控件探测",
+            "腾讯会议窗口探测",
+        ):
+            payload = build_skill_call("task-test", user_input)
+            self.assertEqual(payload["skill_name"], "TencentMeetingProbeSkill")
+
+    def test_meeting_business_intent_wins_over_probe_words(self) -> None:
+        for user_input in (
+            "查找腾讯会议并加入",
+            "识别腾讯会议后输入会议码1234",
+            "探测腾讯会议并创建会议",
+        ):
+            payload = build_skill_call("task-test", user_input)
+            self.assertEqual(payload["skill_name"], "UnsupportedTargetSkill")
+            self.assertEqual(payload["params"]["target"], "meeting")
+
+    def test_logger_sanitizes_nested_image_base64(self) -> None:
+        payload = {"final_observation": {"screenshot_thumbnail": "data:image/webp;base64,abcdef"}}
+        safe = SensitiveDataFilter.sanitize(payload)
+        self.assertEqual(safe["final_observation"]["screenshot_thumbnail"], "<base64:29 chars>")
+
+    def test_tencent_meeting_config_contains_paths_and_titles(self) -> None:
+        config = get_allowed_app("tencent_meeting")
+        self.assertIsNotNone(config)
+        assert config is not None
+        self.assertIn("WeMeet", config["title_keywords"])
+        self.assertIn("wemeetapp.exe", config["process_names"])
+        self.assertTrue(any("%LOCALAPPDATA%" in path for path in config["exe_candidates"]))
+        self.assertIsInstance(resolve_app_executables("tencent_meeting"), list)
+
+    def test_meeting_candidate_has_standard_structure(self) -> None:
+        skill = TencentMeetingProbeSkill()
+        desktop = {
+            "controls": [
+                {
+                    "ref": "dref_003",
+                    "snapshot_id": "dsnap-0001",
+                    "name": "加入会议",
+                    "control_type": "Button",
+                    "auto_id": "btnJoinMeeting",
+                    "class_name": "Button",
+                    "enabled": True,
+                    "visible": True,
+                    "interactable": True,
+                    "editable": False,
+                    "is_password": False,
+                    "source": "uia",
+                    "bounding_box": {"x": 1, "y": 2, "w": 3, "h": 4},
+                }
+            ]
+        }
+        candidate = skill._meeting_candidates(desktop)[0]
+        expected_keys = {
+            "candidate_type",
+            "ref",
+            "snapshot_id",
+            "name",
+            "control_type",
+            "auto_id",
+            "class_name",
+            "enabled",
+            "visible",
+            "interactable",
+            "editable",
+            "is_password",
+            "confidence",
+            "matched_rule",
+            "exclude_checked",
+            "source",
+            "bounding_box",
+        }
+        self.assertTrue(expected_keys.issubset(candidate.keys()))
+        self.assertEqual(candidate["candidate_type"], "join_meeting")
+        self.assertEqual(candidate["confidence"], "high")
+
+    def test_verification_code_is_excluded_from_meeting_code_candidate(self) -> None:
+        skill = TencentMeetingProbeSkill()
+        desktop = {
+            "controls": [
+                {
+                    "ref": "dref_004",
+                    "snapshot_id": "dsnap-0001",
+                    "name": "验证码 Meeting Code",
+                    "control_type": "Edit",
+                    "enabled": True,
+                    "visible": True,
+                    "interactable": True,
+                    "editable": True,
+                    "is_password": False,
+                    "source": "uia",
+                }
+            ]
+        }
+        self.assertEqual(skill._meeting_candidates(desktop), [])
+
+    def test_tencent_probe_uses_unified_window_polling(self) -> None:
+        text = (AGENT_DIR / "skills" / "tencent_meeting_probe_skill.py").read_text(encoding="utf-8")
+        self.assertNotIn("desktop_wait_for_window", text)
+        self.assertIn("正在轮询窗口标题", text)
+        self.assertIn("checked_keywords", text)
+
+    def test_cef_like_surface_is_result_oriented(self) -> None:
+        skill = TencentMeetingProbeSkill()
+        self.assertTrue(skill._cef_like_surface({"controls": [{"control_type": "Window", "interactable": True}]}))
+        self.assertFalse(
+            skill._cef_like_surface(
+                {
+                    "controls": [
+                        {
+                            "name": "普通按钮",
+                            "control_type": "Button",
+                            "class_name": "Qt680QWindowIcon",
+                            "interactable": True,
+                        },
+                        {
+                            "name": "普通输入框",
+                            "control_type": "Edit",
+                            "class_name": "Qt680QWindowIcon",
+                            "interactable": True,
+                        },
+                        {
+                            "name": "更多",
+                            "control_type": "MenuItem",
+                            "class_name": "Qt680QWindowIcon",
+                            "interactable": True,
+                        },
+                        {
+                            "name": "设置",
+                            "control_type": "Button",
+                            "class_name": "Qt680QWindowIcon",
+                            "interactable": True,
+                        },
+                        {
+                            "name": "帮助",
+                            "control_type": "Button",
+                            "class_name": "Qt680QWindowIcon",
+                            "interactable": True,
+                        },
+                        {
+                            "name": "状态",
+                            "control_type": "Text",
+                            "class_name": "Qt680QWindowIcon",
+                            "interactable": False,
+                        },
+                    ]
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

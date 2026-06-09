@@ -47,5 +47,5 @@ class UnsupportedTargetSkill(BaseSkill):
         if target == "movie_play":
             return "请尝试“搜索一部热门电影并播放相关视频”"
         if target == "meeting":
-            return "Desktop Tools 已在 Phase 5 提供观察基建；会议加入 / 创建将在 Phase 6 实现"
+            return "该能力将在 Phase 6 / Phase 7 实现，当前 Phase 5 只支持腾讯会议控件探测，不执行加入、创建或预约"
         return f"请在 {planned_phase} 实现对应 Tool 与 Skill 后再支持"

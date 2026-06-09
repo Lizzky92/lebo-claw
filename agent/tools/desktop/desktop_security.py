@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -28,13 +29,44 @@ ALLOWED_APPS: dict[str, dict[str, Any]] = {
     },
     "tencent_meeting": {
         "display_name": "腾讯会议",
-        "exe_candidates": ["wemeetapp.exe", "TencentMeeting.exe", "wemeet.exe"],
-        "title_keywords": ["腾讯会议", "Tencent Meeting", "VooV Meeting"],
+        "process_names": [
+            "wemeetapp.exe",
+            "TencentMeeting.exe",
+            "WeMeet.exe",
+            "VooVMeeting.exe",
+        ],
+        "exe_candidates": [
+            r"C:\Program Files (x86)\Tencent\WeMeet\wemeetapp.exe",
+            r"C:\Program Files\Tencent\WeMeet\wemeetapp.exe",
+            r"%LOCALAPPDATA%\Tencent\WeMeet\wemeetapp.exe",
+            r"%APPDATA%\Tencent\WeMeet\wemeetapp.exe",
+            r"%LOCALAPPDATA%\Programs\Tencent\WeMeet\wemeetapp.exe",
+            r"%ProgramFiles(x86)%\Tencent\WeMeet\wemeetapp.exe",
+            r"%ProgramFiles%\Tencent\WeMeet\wemeetapp.exe",
+            "wemeetapp.exe",
+            "TencentMeeting.exe",
+            "WeMeet.exe",
+            "VooVMeeting.exe",
+        ],
+        "title_keywords": ["腾讯会议", "Tencent Meeting", "WeMeet", "VooV Meeting"],
         "allow_type": False,
         "allow_click": False,
         "probe_only": True,
     },
 }
+
+REGISTRY_DISPLAY_NAME_KEYWORDS = (
+    "腾讯会议",
+    "WeMeet",
+    "Tencent Meeting",
+    "VooV Meeting",
+)
+TENCENT_MEETING_EXECUTABLE_NAMES = (
+    "wemeetapp.exe",
+    "TencentMeeting.exe",
+    "WeMeet.exe",
+    "VooVMeeting.exe",
+)
 
 PASSWORD_KEYWORDS = (
     "password",
@@ -77,6 +109,109 @@ def get_allowed_app(app_name: str | None) -> dict[str, Any] | None:
     if not app_name:
         return None
     return ALLOWED_APPS.get(app_name.strip().lower())
+
+
+def resolve_app_executables(app_name: str) -> list[str]:
+    config = get_allowed_app(app_name)
+    if not config:
+        return []
+    candidates: list[str] = []
+    candidates.extend(config.get("exe_candidates") or [])
+    if app_name == "tencent_meeting":
+        candidates.extend(find_app_paths_from_registry(list(REGISTRY_DISPLAY_NAME_KEYWORDS)))
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        expanded = os.path.expandvars(str(candidate))
+        if os.path.isabs(expanded) and not os.path.exists(expanded):
+            continue
+        key = expanded.lower()
+        if key not in seen:
+            seen.add(key)
+            resolved.append(expanded)
+    return resolved
+
+
+def find_app_paths_from_registry(display_name_keywords: list[str]) -> list[str]:
+    """Search Windows uninstall registry for local Tencent Meeting executables only."""
+    try:
+        import winreg  # type: ignore
+    except Exception:
+        return []
+
+    roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    paths: list[str] = []
+    for root, subkey in roots:
+        try:
+            with winreg.OpenKey(root, subkey) as parent:
+                for index in range(winreg.QueryInfoKey(parent)[0]):
+                    try:
+                        child_name = winreg.EnumKey(parent, index)
+                        with winreg.OpenKey(parent, child_name) as child:
+                            values = _registry_values(child, winreg)
+                    except OSError:
+                        continue
+                    display_name = str(values.get("DisplayName") or "")
+                    if not any(keyword.lower() in display_name.lower() for keyword in display_name_keywords):
+                        continue
+                    paths.extend(_paths_from_registry_values(values))
+        except OSError:
+            continue
+    return _existing_unique_paths(paths)
+
+
+def _registry_values(key: Any, winreg: Any) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for index in range(winreg.QueryInfoKey(key)[1]):
+        try:
+            name, value, _ = winreg.EnumValue(key, index)
+        except OSError:
+            continue
+        if name in {"DisplayName", "InstallLocation", "DisplayIcon", "UninstallString"}:
+            values[name] = str(value)
+    return values
+
+
+def _paths_from_registry_values(values: dict[str, str]) -> list[str]:
+    paths: list[str] = []
+    install_location = os.path.expandvars(values.get("InstallLocation") or "").strip().strip('"')
+    if install_location:
+        for exe_name in TENCENT_MEETING_EXECUTABLE_NAMES:
+            paths.append(os.path.join(install_location, exe_name))
+    for key in ("DisplayIcon", "UninstallString"):
+        parsed = _extract_local_exe_path(values.get(key) or "")
+        if parsed:
+            paths.append(parsed)
+    return paths
+
+
+def _extract_local_exe_path(value: str) -> str | None:
+    text = os.path.expandvars((value or "").strip())
+    if not text:
+        return None
+    quoted = re.search(r'"([^"]+\.exe)"', text, re.IGNORECASE)
+    if quoted:
+        return quoted.group(1)
+    match = re.search(r"([A-Za-z]:\\[^,\s]+?\.exe)", text, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _existing_unique_paths(paths: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for path in paths:
+        normalized = os.path.normpath(os.path.expandvars(path))
+        if not os.path.exists(normalized):
+            continue
+        key = normalized.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(normalized)
+    return result
 
 
 def app_not_allowed_error(app_name: str | None) -> dict[str, str]:

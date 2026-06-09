@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from tools.desktop.desktop_security import get_allowed_app
+from tools.desktop.desktop_security import resolve_app_executables
 from tools.tool_result import ToolResult
 
 
@@ -98,8 +99,18 @@ class DesktopSession:
                 duration_ms=_duration_ms(start),
             )
 
+        attached = self._find_existing_app_window(config)
+        if attached:
+            return ToolResult(
+                "success",
+                f"已发现并复用应用窗口：{config['display_name']}",
+                data={"app_name": app_name, "launched": False, "attached_window": attached},
+                duration_ms=_duration_ms(start),
+            )
+
+        executables = resolve_app_executables(app_name)
         last_error = None
-        for executable in config["exe_candidates"]:
+        for executable in executables:
             try:
                 process = subprocess.Popen([executable], shell=False)
                 return ToolResult(
@@ -119,11 +130,22 @@ class DesktopSession:
             error={
                 "code": "APP_NOT_FOUND",
                 "internal_code": "APP_LAUNCH_FAILED",
-                "detail": last_error or "所有 exe_candidates 启动失败",
+                "detail": last_error or "未找到已存在窗口，且所有 exe_candidates / Registry 路径均不可用",
                 "suggestion": "请确认白名单应用已安装，并可从当前 Windows 用户会话启动",
             },
             duration_ms=_duration_ms(start),
         )
+
+    def _find_existing_app_window(self, config: dict[str, Any]) -> dict[str, Any] | None:
+        result = self.list_windows()
+        if result.status != "success":
+            return None
+        keywords = config.get("title_keywords") or []
+        for window in result.data.get("windows") or []:
+            title = window.get("title") or ""
+            if any(keyword in title for keyword in keywords):
+                return window
+        return None
 
     def list_windows(self, backend: str = "uia") -> ToolResult:
         start = time.perf_counter()

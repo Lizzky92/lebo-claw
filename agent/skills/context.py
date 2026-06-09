@@ -28,6 +28,8 @@ class EventReporter:
         self.task_id = task_id
         self.skill_name = skill_name
         self.start_time_perf = start_time_perf
+        self.logical_step_indices: set[int] = set()
+        self.step_events_count = 0
 
     async def send_step_update(
         self,
@@ -38,7 +40,10 @@ class EventReporter:
         progress: dict[str, Any] | None = None,
         screenshot_thumbnail: str | None = None,
         screenshot_unavailable_reason: str | None = None,
+        detail: dict[str, Any] | None = None,
     ) -> None:
+        self.logical_step_indices.add(step_index)
+        self.step_events_count += 1
         payload = {
             "type": "step_update",
             "task_id": self.task_id,
@@ -58,6 +63,8 @@ class EventReporter:
         }
         if screenshot_unavailable_reason:
             payload["screenshot_unavailable_reason"] = screenshot_unavailable_reason
+        if detail is not None:
+            payload["detail"] = detail
         await self.websocket_client.send_json(payload)
 
     def build_observation(
@@ -96,7 +103,8 @@ class EventReporter:
             "status": status,
             "message": message,
             "final_observation": final_observation or self.build_observation(),
-            "total_steps": total_steps,
+            "total_steps": len(self.logical_step_indices) if self.logical_step_indices else total_steps,
+            "step_events_count": self.step_events_count,
             "total_duration_ms": self.get_total_duration_ms(),
         }
         await self.websocket_client.send_json(payload)

@@ -253,17 +253,24 @@ def _thumbnail(window: Any) -> tuple[str | None, str | None]:
         return None, repr(exc)
 
 
-def desktop_snapshot(window_title: str | None = None, window_handle: int | None = None, max_depth: int = 6, include_screenshot: bool = True) -> ToolResult:
+def desktop_snapshot(
+    window_title: str | None = None,
+    window_handle: int | None = None,
+    max_depth: int = 6,
+    include_screenshot: bool = True,
+    backend: str | None = None,
+) -> ToolResult:
     start = time.perf_counter()
     fallbacks: list[dict[str, Any]] = []
     last_error: dict[str, str] | None = None
     max_depth = min(max(max_depth, 1), 10)
 
-    for backend in ("uia", "win32"):
-        window, error = desktop_session.get_window(window_handle=window_handle, title_contains=window_title, backend=backend)
+    backends = (backend,) if backend in {"uia", "win32"} else ("uia", "win32")
+    for active_backend in backends:
+        window, error = desktop_session.get_window(window_handle=window_handle, title_contains=window_title, backend=active_backend)
         if error:
             last_error = error
-            if backend == "uia":
+            if active_backend == "uia" and backend is None:
                 fallbacks.append({"from": "uia", "to": "win32", "reason": error.get("detail", "UIA window lookup failed"), "timestamp": _timestamp_ms()})
                 continue
             break
@@ -271,8 +278,8 @@ def desktop_snapshot(window_title: str | None = None, window_handle: int | None 
             title = _safe_call(window, "window_text", window_title or "") or window_title or ""
             handle = int(_safe_attr(window, "handle", window_handle or 0) or 0)
             snapshot_id = desktop_ref_store.new_snapshot(title, handle)
-            refs, total_detected = _walk_controls(window, max_depth, backend, snapshot_id, title, handle)
-            if backend == "uia" and not refs:
+            refs, total_detected = _walk_controls(window, max_depth, active_backend, snapshot_id, title, handle)
+            if active_backend == "uia" and backend is None and not refs:
                 fallbacks.append({"from": "uia", "to": "win32", "reason": "UIA controls_count == 0", "timestamp": _timestamp_ms()})
                 continue
             selected_refs = sorted(refs, key=_sort_key)[:MAX_CONTROLS_IN_SNAPSHOT]
@@ -286,7 +293,7 @@ def desktop_snapshot(window_title: str | None = None, window_handle: int | None 
                 "desktop": {
                     "window_title": title,
                     "window_handle": handle,
-                    "backend": backend,
+                    "backend": active_backend,
                     "snapshot_id": snapshot_id,
                     "ref_count": len(selected_refs),
                     "refs_preview": _refs_preview(selected_refs),
@@ -313,7 +320,7 @@ def desktop_snapshot(window_title: str | None = None, window_handle: int | None 
                 "detail": repr(exc),
                 "suggestion": "请使用 desktop_print_control_identifiers 调试控件树",
             }
-            if backend == "uia":
+            if active_backend == "uia" and backend is None:
                 fallbacks.append({"from": "uia", "to": "win32", "reason": repr(exc), "timestamp": _timestamp_ms()})
                 continue
 
