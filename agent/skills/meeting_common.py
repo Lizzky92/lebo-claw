@@ -186,14 +186,31 @@ def enrich_meeting_snapshot(result: ToolResult) -> ToolResult:
     if result.status != "success":
         return result
     desktop = result.data.setdefault("desktop", {})
+    desktop["current_page"] = detect_current_meeting_page(desktop)
     desktop["meeting_candidates"] = build_meeting_candidates(desktop)
     desktop["candidate_count"] = len(desktop["meeting_candidates"])
     desktop["summary"] = build_summary(desktop)
     return result
 
 
+def detect_current_meeting_page(desktop: dict[str, Any]) -> str:
+    text = _desktop_text(desktop)
+    if "qapplication.wemeet://page/home" in text:
+        return "home"
+    if "qapplication.wemeet://page/join" in text or "meeting/join" in text:
+        return "join"
+    if "qapplication.wemeet://page/quick" in text or "meeting/quick" in text:
+        return "quick"
+    if any(keyword.lower() in text for keyword in PRE_MEETING_SETTING_KEYWORDS):
+        return "pre_meeting"
+    if any(keyword.lower() in text for keyword in ("离开会议", "共享屏幕", "participants", "share screen", "leave meeting")):
+        return "in_meeting"
+    return "unknown"
+
+
 def build_meeting_candidates(desktop: dict[str, Any]) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
     for control in desktop.get("controls") or []:
         candidate_type = None
         confidence = "medium"
@@ -209,7 +226,11 @@ def build_meeting_candidates(desktop: dict[str, Any]) -> list[dict[str, Any]]:
         elif select_display_name_input_ref({"desktop": {"controls": [control]}}):
             candidate_type = "display_name_input"
         if candidate_type:
-            candidates.append(_candidate(control, candidate_type, confidence))
+            candidate = _candidate(control, candidate_type, confidence)
+            candidates.append(candidate)
+            if candidate.get("ref"):
+                seen_refs.add(str(candidate.get("ref")))
+    candidates.extend(_infer_home_entry_candidates(desktop, seen_refs))
     rank = {"high": 0, "medium": 1, "low": 2}
     type_rank = {"join_meeting": 0, "quick_meeting": 1, "meeting_code_input": 2, "display_name_input": 3}
     candidates.sort(key=lambda item: (rank.get(item["confidence"], 9), type_rank.get(item["candidate_type"], 9), 0 if item.get("auto_id") else 1))
@@ -236,6 +257,9 @@ def select_interactable_ref_by_keywords(
     exclude: list[str] | None = None,
     preferred_control_types: set[str] | None = None,
 ) -> dict[str, Any] | None:
+    inferred = _select_candidate_by_keywords(snapshot_data, keywords, exclude=exclude)
+    if inferred:
+        return inferred
     controls = (snapshot_data.get("desktop") or {}).get("controls") or []
     matches = []
     for control in controls:
@@ -254,6 +278,27 @@ def select_interactable_ref_by_keywords(
         if control.get("auto_id"):
             score -= 2
         matches.append((score, control))
+    matches.sort(key=lambda item: item[0])
+    return matches[0][1] if matches else None
+
+
+def _select_candidate_by_keywords(snapshot_data: dict[str, Any], keywords: list[str], *, exclude: list[str] | None = None) -> dict[str, Any] | None:
+    desktop = snapshot_data.get("desktop") or {}
+    candidates = desktop.get("meeting_candidates") or []
+    matches = []
+    for candidate in candidates:
+        if exclude and _matches_keywords(candidate, exclude, exclude=[]):
+            continue
+        if not _matches_keywords(candidate, keywords, include_value=True, exclude=exclude or []):
+            continue
+        score = 0
+        if candidate.get("candidate_source") == "control_tree_inferred":
+            score += 8
+        if candidate.get("confidence") == "high":
+            score -= 20
+        elif candidate.get("confidence") == "medium":
+            score -= 10
+        matches.append((score, candidate))
     matches.sort(key=lambda item: item[0])
     return matches[0][1] if matches else None
 
@@ -344,10 +389,13 @@ def build_summary(desktop: dict[str, Any]) -> dict[str, Any]:
     return {
         "backend": desktop.get("backend"),
         "snapshot_id": desktop.get("snapshot_id"),
+        "current_page": desktop.get("current_page") or detect_current_meeting_page(desktop),
         "ref_count": desktop.get("ref_count", len(controls)),
         "controls_count": len(controls),
         "candidate_count": len(candidates),
         "candidate_types": sorted({candidate.get("candidate_type") for candidate in candidates if candidate.get("candidate_type")}),
+        "candidate_sources": sorted({candidate.get("candidate_source") for candidate in candidates if candidate.get("candidate_source")}),
+        "candidate_empty_reason": "未发现可安全操作的腾讯会议业务候选控件" if not candidates else None,
         "business_controls_not_exposed": business_controls_not_exposed,
         "cef_like_surface_detected": business_controls_not_exposed and _interactable_controls_are_window_chrome_only(controls),
     }
@@ -379,11 +427,85 @@ def _candidate(control: dict[str, Any], candidate_type: str, confidence: str) ->
         "editable": bool(control.get("editable")),
         "is_password": bool(control.get("is_password")),
         "confidence": confidence,
+        "candidate_source": control.get("candidate_source") or "direct_control",
+        "action_source": control.get("action_source") or "uia_direct",
+        "explanation": control.get("explanation"),
         "matched_rule": f"candidate_type={candidate_type}",
         "exclude_checked": True,
         "source": control.get("source"),
         "bounding_box": control.get("bounding_box"),
     }
+
+
+def _infer_home_entry_candidates(desktop: dict[str, Any], seen_refs: set[str]) -> list[dict[str, Any]]:
+    if (desktop.get("current_page") or detect_current_meeting_page(desktop)) != "home":
+        return []
+    controls = desktop.get("controls") or []
+    inferred: list[dict[str, Any]] = []
+    for label in controls:
+        candidate_type = None
+        if _matches_keywords(label, JOIN_ENTRY_KEYWORDS, exclude=EXCLUDE_COMMON_ACTION_KEYWORDS):
+            candidate_type = "join_meeting"
+        elif _matches_keywords(label, CREATE_ENTRY_KEYWORDS, exclude=EXCLUDE_CREATE_ENTRY_KEYWORDS):
+            candidate_type = "quick_meeting"
+        if not candidate_type:
+            continue
+        target = _nearest_click_container(label, controls)
+        if not target or not target.get("ref") or str(target.get("ref")) in seen_refs:
+            continue
+        inferred_control = dict(target)
+        inferred_control.update(
+            {
+                "name": label.get("name") or target.get("name"),
+                "candidate_source": "control_tree_inferred",
+                "action_source": "uia_tree_inferred",
+                "explanation": "根据控件树结构和相邻控件推断",
+            }
+        )
+        inferred.append(_candidate(inferred_control, candidate_type, "low"))
+        seen_refs.add(str(target.get("ref")))
+    return inferred
+
+
+def _nearest_click_container(label: dict[str, Any], controls: list[dict[str, Any]]) -> dict[str, Any] | None:
+    label_path = label.get("tree_path") or []
+    label_box = label.get("bounding_box") or {}
+    best: tuple[int, dict[str, Any]] | None = None
+    for control in controls:
+        ref = control.get("ref")
+        if not ref or not control.get("visible") or not control.get("enabled") or control.get("is_password"):
+            continue
+        if ref == label.get("ref"):
+            continue
+        control_type = str(control.get("control_type") or "")
+        class_name = str(control.get("class_name") or "")
+        if control_type not in {"Pane", "Button", "ListItem", "Image", "Custom"} and "NXQt" not in class_name:
+            continue
+        path = control.get("tree_path") or []
+        score = _tree_distance(label_path, path) * 10 + _box_distance(label_box, control.get("bounding_box") or {})
+        if best is None or score < best[0]:
+            best = (score, control)
+    return best[1] if best else None
+
+
+def _tree_distance(left: list[int], right: list[int]) -> int:
+    shared = 0
+    for a, b in zip(left, right):
+        if a != b:
+            break
+        shared += 1
+    return (len(left) - shared) + (len(right) - shared)
+
+
+def _box_distance(left: dict[str, Any], right: dict[str, Any]) -> int:
+    try:
+        lx = int(left.get("x", 0)) + int(left.get("w", 0)) // 2
+        ly = int(left.get("y", 0)) + int(left.get("h", 0)) // 2
+        rx = int(right.get("x", 0)) + int(right.get("w", 0)) // 2
+        ry = int(right.get("y", 0)) + int(right.get("h", 0)) // 2
+        return abs(lx - rx) + abs(ly - ry)
+    except Exception:
+        return 9999
 
 
 def _looks_like_meeting_code_input(control: dict[str, Any]) -> bool:
@@ -404,6 +526,13 @@ def _matches_keywords(control: dict[str, Any], keywords: list[str], *, include_v
     if exclude and any(token.lower() in haystack for token in exclude):
         return False
     return any(token.lower() in haystack for token in keywords)
+
+
+def _desktop_text(desktop: dict[str, Any]) -> str:
+    parts = []
+    for control in desktop.get("controls") or []:
+        parts.extend(str(control.get(key) or "") for key in ("name", "auto_id", "class_name", "value"))
+    return " ".join(parts).lower()
 
 
 def _name_equals(control: dict[str, Any], expected: str) -> bool:

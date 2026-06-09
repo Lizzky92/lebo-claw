@@ -25,6 +25,8 @@ from skills.meeting_common import (
     MEETING_CODE_INPUT_KEYWORDS,
     PRE_MEETING_SETTING_KEYWORDS,
     build_meeting_candidates,
+    build_summary,
+    detect_current_meeting_page,
     detect_pre_meeting_settings,
     mask_meeting_code,
     sanitize_display_name,
@@ -33,8 +35,9 @@ from skills.meeting_common import (
     select_interactable_ref_by_keywords,
     validate_meeting_code,
 )
-from tools.desktop.desktop_url_scheme import build_safe_meeting_url, is_safe_meeting_url, sanitize_display_name as sanitize_url_name
-from tools.desktop.desktop_verify import _classify_meeting_state
+from tools.desktop.desktop_url_scheme import build_safe_meeting_url, infer_meeting_url_action, is_safe_meeting_url, mask_meeting_url, sanitize_display_name as sanitize_url_name
+from tools.desktop.desktop_verify import _classify_meeting_state, _meeting_state_result
+from tools.tool_result import ToolResult
 
 
 class Phase6StaticTests(unittest.TestCase):
@@ -116,12 +119,19 @@ class Phase6StaticTests(unittest.TestCase):
         self.assertEqual(_classify_meeting_state({"desktop": {"controls": [_control("d9", "等待主持人", "Text")]}}), "WAITING_ROOM")
         self.assertEqual(_classify_meeting_state({"desktop": {"controls": [_control("d10", "会议号不存在", "Text")]}}), "INVALID_MEETING_CODE")
         self.assertEqual(_classify_meeting_state({"desktop": {"controls": [_control("d11", "会议密码", "Edit", editable=True)]}}), "MEETING_PASSWORD_REQUIRED")
+        unknown = _meeting_state_result("UNKNOWN", ToolResult("success", "snapshot", data={"desktop": {"controls": []}}), 1)
+        self.assertEqual(unknown.status, "failed")
+        self.assertEqual(unknown.error["code"], "UNKNOWN_MEETING_STATE")
 
     def test_url_scheme_safety(self) -> None:
         url = build_safe_meeting_url("join", meeting_code="1234", display_name="LEBO Test")
         self.assertTrue(url.startswith("wemeetapp://"))
         self.assertIn("meeting_code=1234", url)
         self.assertTrue(is_safe_meeting_url(url))
+        self.assertEqual(infer_meeting_url_action(url), "join")
+        self.assertIn("meeting_code=<masked>", mask_meeting_url(url))
+        quick_url = build_safe_meeting_url("quick")
+        self.assertEqual(infer_meeting_url_action(quick_url), "quick")
         self.assertFalse(is_safe_meeting_url("https://example.com/?meeting_code=1234"))
         self.assertFalse(is_safe_meeting_url("wemeetapp://page/meeting/join?password=1234"))
         self.assertEqual(sanitize_url_name("张三 Test-1"), "张三 Test-1")
@@ -135,6 +145,31 @@ class Phase6StaticTests(unittest.TestCase):
             self.assertIn(token, join_text)
         for token in ("AFTER_LOGIN_CHECK", "AFTER_CLICK_CREATE_MEETING", "AFTER_PRE_MEETING_SETTING", "AFTER_PERMISSION_CONFIRM", "SNAPSHOT_MAIN_WINDOW"):
             self.assertIn(token, create_text)
+        self.assertIn("_resume_after_human", join_text)
+        self.assertNotIn("用户已接管处理，腾讯会议加入流程暂停在人工确认后", join_text)
+        self.assertNotIn('state_name in {"JOINED", "WAITING_ROOM", "PRE_MEETING_SETTING", "UNKNOWN"}', join_text)
+        self.assertIn("CREATE_NOT_VERIFIED", create_text)
+        self.assertNotIn('state_name in {"JOINED", "PRE_MEETING_SETTING", "UNKNOWN"}', create_text)
+
+    def test_meeting_snapshot_page_and_inferred_candidates(self) -> None:
+        desktop = {
+            "backend": "uia",
+            "snapshot_id": "dsnap-home",
+            "controls": [
+                _control("d1", "", "Pane", interactable=False, class_name="NXQtDraggableArea", tree_path=[0, 1], bounding_box={"x": 100, "y": 100, "w": 180, "h": 80}),
+                _control("d2", "加入会议", "Text", interactable=False, class_name="NXQtText", tree_path=[0, 1, 0], bounding_box={"x": 120, "y": 120, "w": 80, "h": 24}),
+                _control("d3", "", "Pane", interactable=False, class_name="NXQtDraggableArea", tree_path=[0, 2], bounding_box={"x": 300, "y": 100, "w": 180, "h": 80}),
+                _control("d4", "快速会议", "Text", interactable=False, class_name="NXQtText", tree_path=[0, 2, 0], bounding_box={"x": 320, "y": 120, "w": 80, "h": 24}),
+                _control("d5", "", "Pane", auto_id="QApplication.wemeet://page/home", interactable=False, class_name="NXQtWindow", tree_path=[0], bounding_box={"x": 0, "y": 0, "w": 800, "h": 600}),
+            ],
+        }
+        self.assertEqual(detect_current_meeting_page(desktop), "home")
+        candidates = build_meeting_candidates(desktop)
+        self.assertEqual({item["candidate_type"] for item in candidates}, {"join_meeting", "quick_meeting"})
+        self.assertTrue(all(item["candidate_source"] == "control_tree_inferred" for item in candidates))
+        summary = build_summary({**desktop, "meeting_candidates": candidates, "current_page": "home"})
+        self.assertEqual(summary["current_page"], "home")
+        self.assertEqual(summary["candidate_count"], 2)
 
     def test_no_forbidden_phase6_automation(self) -> None:
         forbidden = ("desktop_find_control(", "shell=True", "pytesseract", "easyocr", "cv2.matchTemplate", "pyautogui.click")
@@ -147,20 +182,33 @@ class Phase6StaticTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
-def _control(ref: str, name: str, control_type: str, editable: bool = False, interactable: bool = True) -> dict:
+def _control(
+    ref: str,
+    name: str,
+    control_type: str,
+    editable: bool = False,
+    interactable: bool = True,
+    *,
+    auto_id: str = "",
+    class_name: str | None = None,
+    tree_path: list[int] | None = None,
+    bounding_box: dict | None = None,
+) -> dict:
     return {
         "ref": ref,
         "snapshot_id": "dsnap-0001",
         "name": name,
         "control_type": control_type,
-        "auto_id": "",
-        "class_name": control_type,
+        "auto_id": auto_id,
+        "class_name": class_name or control_type,
         "enabled": True,
         "visible": True,
         "editable": editable,
         "interactable": interactable,
         "is_password": False,
         "source": "uia",
+        "tree_path": tree_path or [],
+        "bounding_box": bounding_box or {"x": 0, "y": 0, "w": 0, "h": 0},
     }
 
 

@@ -61,14 +61,14 @@ def _activate_ref_window(item: DesktopRef) -> ToolResult | None:
     return None if active.status == "success" else active
 
 
-async def desktop_click_ref(ref: str, snapshot_id: str) -> ToolResult:
+async def desktop_click_ref(ref: str, snapshot_id: str, allow_inferred: bool = False) -> ToolResult:
     start = time.perf_counter()
     item, invalid = _validate_ref_for_action(ref, snapshot_id)
     if invalid:
         invalid.duration_ms = _duration_ms(start)
         return invalid
     assert item is not None
-    if not item.interactable or not item.visible or not item.enabled:
+    if not item.visible or not item.enabled or (not item.interactable and not allow_inferred):
         return ToolResult(
             "failed",
             "控件不可点击",
@@ -92,7 +92,7 @@ async def desktop_click_ref(ref: str, snapshot_id: str) -> ToolResult:
         return ToolResult(
             "success",
             f"已点击 desktop ref={ref}",
-            data={"ref": ref, "snapshot_id": snapshot_id, "control": item.to_public_dict()},
+            data={"ref": ref, "snapshot_id": snapshot_id, "allow_inferred": allow_inferred, "control": item.to_public_dict()},
             duration_ms=_duration_ms(start),
         )
     except Exception as exc:

@@ -34,6 +34,19 @@ def build_safe_meeting_url(action: str, meeting_code: str | None = None, display
     return "wemeetapp://page/meeting/quick"
 
 
+def infer_meeting_url_action(url: str) -> str | None:
+    lowered = (url or "").lower()
+    if "meeting/join" in lowered or "page/join" in lowered:
+        return "join"
+    if "meeting/quick" in lowered or "page/quick" in lowered:
+        return "quick"
+    return None
+
+
+def mask_meeting_url(url: str) -> str:
+    return re.sub(r"meeting_code=\d+", "meeting_code=<masked>", url or "")
+
+
 def is_safe_meeting_url(url: str) -> bool:
     if not any((url or "").startswith(prefix) for prefix in ALLOWED_MEETING_SCHEMES):
         return False
@@ -49,10 +62,25 @@ def is_meeting_url_scheme_available() -> bool:
 
 async def launch_meeting_url_scheme(url: str) -> ToolResult:
     start = time.perf_counter()
+    url_scheme = {
+        "attempted": True,
+        "action": infer_meeting_url_action(url),
+        "scheme_used": mask_meeting_url(url),
+        "launched": False,
+        "before_snapshot_id": None,
+        "after_snapshot_id": None,
+        "before_window_title": None,
+        "after_window_title": None,
+        "page_changed": None,
+        "verified": False,
+        "error_code": None,
+    }
     if not is_safe_meeting_url(url):
+        url_scheme["error_code"] = "URL_SCHEME_FAILED"
         return ToolResult(
             "failed",
             "URL Scheme 被安全策略阻断",
+            data={"url_scheme": url_scheme},
             error={
                 "code": "URL_SCHEME_FAILED",
                 "internal_code": "UNSAFE_MEETING_URL_SCHEME",
@@ -62,9 +90,11 @@ async def launch_meeting_url_scheme(url: str) -> ToolResult:
             duration_ms=int((time.perf_counter() - start) * 1000),
         )
     if not is_meeting_url_scheme_available():
+        url_scheme["error_code"] = "URL_SCHEME_NOT_VERIFIED"
         return ToolResult(
             "failed",
             "当前环境未验证 Tencent Meeting URL Scheme 可用",
+            data={"url_scheme": url_scheme},
             error={
                 "code": "URL_SCHEME_NOT_VERIFIED",
                 "internal_code": "URL_SCHEME_NOT_VERIFIED",
@@ -75,16 +105,19 @@ async def launch_meeting_url_scheme(url: str) -> ToolResult:
         )
     try:
         os.startfile(url)  # type: ignore[attr-defined]
+        url_scheme["launched"] = True
         return ToolResult(
             "success",
             "已尝试通过 Tencent Meeting URL Scheme 唤起应用",
-            data={"url_scheme": re.sub(r"meeting_code=\d+", "meeting_code=<masked>", url)},
+            data={"url_scheme": url_scheme},
             duration_ms=int((time.perf_counter() - start) * 1000),
         )
     except Exception as exc:
+        url_scheme["error_code"] = "URL_SCHEME_FAILED"
         return ToolResult(
             "failed",
             "Tencent Meeting URL Scheme 启动失败",
+            data={"url_scheme": url_scheme},
             error={
                 "code": "URL_SCHEME_FAILED",
                 "internal_code": "URL_SCHEME_LAUNCH_FAILED",

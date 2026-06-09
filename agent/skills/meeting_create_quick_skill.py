@@ -64,16 +64,22 @@ class MeetingCreateQuickSkill(BaseSkill):
             if detect_cef_like_surface(snapshot.data) and is_meeting_url_scheme_available():
                 launched = await state.tool(launch_meeting_url_scheme(build_safe_meeting_url("quick")))
                 await state.step(3, "URL Scheme 降级", "done" if launched.status == "success" else "failed", launched.message)
-                if launched.status != "success":
+                await asyncio.sleep(2)
+                after_scheme = await state.tool(snapshot_tencent_meeting(handle, include_screenshot=True))
+                launched = self._with_url_scheme_verification(launched, snapshot, after_scheme)
+                meeting_data["url_scheme"] = launched.data.get("url_scheme")
+                if launched.status != "success" or not launched.data.get("url_scheme", {}).get("verified"):
                     await self._need_human(ctx, snapshot, "URL_SCHEME_FAILED", launched.message, "SNAPSHOT_MAIN_WINDOW", meeting_data, 3, launched.error)
                     return
+                snapshot = after_scheme
             else:
                 reason = "CEF_LIKE_SURFACE_DETECTED" if detect_cef_like_surface(snapshot.data) else "CREATE_ENTRY_NOT_FOUND"
                 await self._need_human(ctx, snapshot, reason, "未找到快速会议/创建会议入口，请在电脑端处理后继续", "AFTER_CLICK_CREATE_MEETING", meeting_data, 3)
                 return
         else:
             await state.step(3, "识别快速会议入口", "done", f"已选择创建入口 ref={create_ref['ref']}")
-            clicked = await state.tool(desktop_click_ref(create_ref["ref"], create_ref["snapshot_id"]))
+            allow_inferred = create_ref.get("candidate_source") == "control_tree_inferred"
+            clicked = await state.tool(desktop_click_ref(create_ref["ref"], create_ref["snapshot_id"], allow_inferred=allow_inferred))
             await state.step(4, "点击快速会议", "done" if clicked.status == "success" else "failed", clicked.message)
             if await self._fail_if_needed(ctx, clicked, meeting_data, 4):
                 return
@@ -99,14 +105,36 @@ class MeetingCreateQuickSkill(BaseSkill):
 
         verify = await state.tool(verify_meeting_entered(window_handle=handle, timeout_ms=15000))
         state_name = verify.data.get("meeting_state") or ("TIMEOUT" if verify.status == "timeout" else "UNKNOWN")
-        meeting_data["current_state"] = "MEETING_CREATED" if state_name == "JOINED" else ("CREATE_SUBMITTED" if state_name == "UNKNOWN" else state_name)
+        meeting_data["current_state"] = "MEETING_CREATED" if state_name == "JOINED" else ("CREATE_NOT_VERIFIED" if state_name == "UNKNOWN" else state_name)
         meeting_data["entered_meeting"] = state_name == "JOINED"
+        meeting_data["verified"] = state_name in {"JOINED", "PRE_MEETING_SETTING"}
+        meeting_data["need_user_action"] = state_name == "PRE_MEETING_SETTING"
         await state.step(6, "确认会议创建结果", "done" if verify.status == "success" else "warning", verify.message, verify)
-        if state_name in {"JOINED", "PRE_MEETING_SETTING", "UNKNOWN"}:
-            await ctx.reporter.send_task_complete("success", "已尝试创建腾讯会议", self._observation(ctx, verify, meeting_data, None), total_steps=TOTAL_STEPS)
+        if state_name == "JOINED":
+            await ctx.reporter.send_task_complete("success", "已创建腾讯会议并检测到会议中控件", self._observation(ctx, verify, meeting_data, None), total_steps=TOTAL_STEPS)
+            return
+        if state_name == "PRE_MEETING_SETTING":
+            await ctx.reporter.send_task_complete("success", "已进入腾讯会议会前设置页，需要用户继续确认音视频设置", self._observation(ctx, verify, meeting_data, None), total_steps=TOTAL_STEPS)
             return
         if state_name in {"LOGIN_REQUIRED", "PERMISSION_REQUIRED"}:
             await self._need_human(ctx, verify, state_name, verify.message, "AFTER_PERMISSION_CONFIRM", meeting_data, 6, verify.error)
+            return
+        if state_name == "UNKNOWN":
+            error = {
+                "code": "CREATE_NOT_VERIFIED",
+                "internal_code": "UNKNOWN_MEETING_STATE",
+                "detail": "已尝试创建腾讯会议，但 verify_meeting_entered 返回 UNKNOWN",
+                "suggestion": "请确认是否仍停留在腾讯会议首页，必要时由用户手动创建",
+            }
+            meeting_data["current_state"] = "CREATE_UNKNOWN"
+            meeting_data["verified"] = False
+            meeting_data["need_user_action"] = True
+            await ctx.reporter.send_task_complete(
+                "failed",
+                "已尝试创建腾讯会议，但未能确认进入会议。当前可能仍停留在腾讯会议首页。",
+                self._observation(ctx, verify, meeting_data, error),
+                total_steps=TOTAL_STEPS,
+            )
             return
         await ctx.reporter.send_task_complete("failed", verify.message, self._observation(ctx, verify, meeting_data, verify.error), total_steps=TOTAL_STEPS)
 
@@ -119,7 +147,31 @@ class MeetingCreateQuickSkill(BaseSkill):
         if response.get("selected_option") == "cancel":
             await ctx.reporter.send_task_complete("cancelled", "用户已取消创建腾讯会议", self._observation(ctx, snapshot, meeting_data, {"code": "USER_CANCELLED", "detail": "用户取消任务", "suggestion": "如需继续请重新发起任务"}), total_steps=step)
             return
-        await ctx.reporter.send_task_complete("success", "用户已接管处理，腾讯会议创建流程暂停在人工确认后", self._observation(ctx, snapshot, meeting_data, None), total_steps=step)
+        await self._resume_after_human(ctx, snapshot, meeting_data, step)
+
+    async def _resume_after_human(self, ctx: SkillContext, snapshot: ToolResult, meeting_data: dict[str, Any], step: int) -> None:
+        desktop = snapshot.data.get("desktop") or {}
+        handle = desktop.get("window_handle")
+        resumed = snapshot_tencent_meeting(handle, include_screenshot=True)
+        verify = await verify_meeting_entered(window_handle=handle, timeout_ms=5000)
+        state_name = verify.data.get("meeting_state") or "UNKNOWN"
+        meeting_data["current_state"] = "MEETING_CREATED" if state_name == "JOINED" else ("CREATE_UNKNOWN" if state_name == "UNKNOWN" else state_name)
+        meeting_data["entered_meeting"] = state_name == "JOINED"
+        meeting_data["verified"] = state_name in {"JOINED", "PRE_MEETING_SETTING"}
+        meeting_data["need_user_action"] = state_name in {"PRE_MEETING_SETTING", "UNKNOWN"}
+        if state_name == "JOINED":
+            await ctx.reporter.send_task_complete("success", "用户处理后已检测到腾讯会议会议中控件", self._observation(ctx, verify, meeting_data, None), total_steps=step)
+            return
+        if state_name == "PRE_MEETING_SETTING":
+            await ctx.reporter.send_task_complete("success", "用户处理后已进入会前设置页，需要用户继续确认音视频设置", self._observation(ctx, verify, meeting_data, None), total_steps=step)
+            return
+        error = {
+            "code": "CREATE_NOT_VERIFIED",
+            "internal_code": "UNKNOWN_MEETING_STATE",
+            "detail": "human_response continue 后重新 snapshot 仍未确认会议创建成功",
+            "suggestion": "请重新发起任务或在电脑端手动完成创建",
+        }
+        await ctx.reporter.send_task_complete("failed", "继续执行后仍未能确认腾讯会议创建成功", self._observation(ctx, resumed, meeting_data, error), total_steps=step)
 
     async def _fail_if_needed(self, ctx: SkillContext, result: ToolResult, meeting_data: dict[str, Any], step: int) -> bool:
         if result.status == "success":
@@ -135,6 +187,38 @@ class MeetingCreateQuickSkill(BaseSkill):
         observation["level"] = "full"
         observation["active_window_title"] = desktop.get("window_title")
         return observation
+
+    def _with_url_scheme_verification(self, launched: ToolResult, before: ToolResult, after: ToolResult) -> ToolResult:
+        data = dict(launched.data or {})
+        url_scheme = dict(data.get("url_scheme") or {})
+        before_desktop = before.data.get("desktop") or {}
+        after_desktop = after.data.get("desktop") or {}
+        before_page = before_desktop.get("current_page")
+        after_page = after_desktop.get("current_page")
+        page_changed = before_desktop.get("snapshot_id") != after_desktop.get("snapshot_id") and before_page != after_page
+        verified = after_page in {"quick", "pre_meeting", "in_meeting"} or any(candidate.get("candidate_type") == "quick_meeting" for candidate in after_desktop.get("meeting_candidates") or [])
+        url_scheme.update(
+            {
+                "before_snapshot_id": before_desktop.get("snapshot_id"),
+                "after_snapshot_id": after_desktop.get("snapshot_id"),
+                "before_window_title": before_desktop.get("window_title"),
+                "after_window_title": after_desktop.get("window_title"),
+                "page_changed": page_changed,
+                "verified": bool(verified),
+                "error_code": None if verified else "URL_SCHEME_NOT_EFFECTIVE",
+            }
+        )
+        data["url_scheme"] = url_scheme
+        launched.data = data
+        if not verified:
+            launched.status = "failed"
+            launched.error = {
+                "code": "URL_SCHEME_NOT_EFFECTIVE",
+                "internal_code": "URL_SCHEME_NOT_EFFECTIVE",
+                "detail": "URL Scheme 尝试后页面未进入快速会议/会前/会议页面",
+                "suggestion": "请进入 human_confirmation_required，由用户在电脑端处理",
+            }
+        return launched
 
 
 class _CreateState:
