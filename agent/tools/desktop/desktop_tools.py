@@ -109,9 +109,16 @@ async def desktop_click_ref(ref: str, snapshot_id: str) -> ToolResult:
         )
 
 
-async def desktop_type_ref(ref: str, snapshot_id: str, text: str, clear: bool = False, app_name: str | None = "notepad") -> ToolResult:
+async def desktop_type_ref(
+    ref: str,
+    snapshot_id: str,
+    text: str,
+    clear: bool = False,
+    app_name: str | None = "notepad",
+    input_purpose: str | None = None,
+) -> ToolResult:
     start = time.perf_counter()
-    text_error = validate_desktop_input_text(text, app_name=app_name)
+    text_error = validate_desktop_input_text(text, app_name=app_name, input_purpose=input_purpose)
     if text_error:
         return ToolResult("failed", "桌面输入被安全策略阻断", error=text_error, duration_ms=_duration_ms(start))
     item, invalid = _validate_ref_for_action(ref, snapshot_id)
@@ -156,8 +163,8 @@ async def desktop_type_ref(ref: str, snapshot_id: str, text: str, clear: bool = 
             item.raw.type_keys(text, with_spaces=True, set_foreground=True)
         return ToolResult(
             "success",
-            f"已向 desktop ref={ref} 输入测试文本",
-            data={"ref": ref, "snapshot_id": snapshot_id, "typed_text": text},
+            f"已向 desktop ref={ref} 输入文本",
+            data={"ref": ref, "snapshot_id": snapshot_id, "typed_text": text if input_purpose != "meeting_code" else f"<meeting_code:{len(text)} digits>"},
             duration_ms=_duration_ms(start),
         )
     except Exception as exc:

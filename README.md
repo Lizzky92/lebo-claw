@@ -1,13 +1,13 @@
-# LEBO CLAW / 龙虾脑 Phase 5 MVP
+# LEBO CLAW / 龙虾脑 Phase 6 MVP
 
-LEBO CLAW / 龙虾脑 是一个跨屏 AI 电脑助手 Demo。Phase 5 在 Phase 1-4 通信闭环、基础执行框架、Playwright Browser Tools 和 `Movie_Play_Skill` 之上，新增 Desktop Tools / UIAutomation / `desktop_snapshot` / desktop `ref_map`。Phase 5 只完成桌面工具基建和控件观察，不会加入或创建腾讯会议；Phase 6 才会实现 `Meeting_Join_Skill` 和 `Meeting_Create_Quick_Skill`。
+LEBO CLAW / 龙虾脑 是一个跨屏 AI 电脑助手 Demo。Phase 6 在 Phase 1-5 通信闭环、Browser Tools、`Movie_Play_Skill`、Desktop Tools / UIAutomation / `desktop_snapshot` / desktop `ref_map` 之上，新增腾讯会议加入与快速创建两个确定性 Skill：`Meeting_Join_Skill` 和 `Meeting_Create_Quick_Skill`。
 
 ## 架构说明
 
 - 手机网页端：输入任务、展示 Agent 状态、展示步骤、展示 `final_observation` 和 `error.code`。
 - 后端云端大脑：维护内存任务状态，通过简单规则分发 Skill，不接入 LLM。
 - Windows Agent：轻量无状态执行端，只接收 `skill_call`，执行确定性 Skill 和 Tool。
-- Tool 层：包含 Phase 2 系统工具、Phase 3 Browser Tools、Phase 4 `browser_try_play_video`，以及 Phase 5 Desktop Tools；仍不包含腾讯会议业务控制或 LLM。
+- Tool 层：包含 Phase 2 系统工具、Phase 3 Browser Tools、Phase 4 `browser_try_play_video`、Phase 5 Desktop Tools，以及 Phase 6 `verify_meeting_entered` / URL Scheme 安全降级；仍不包含 LLM。
 
 ## 目录结构
 
@@ -120,6 +120,15 @@ http://电脑局域网IP:8000
 - `desktop_find_control` 仅允许云端 `tool_call` 单步探测，Skill 内部禁止调用。
 - `task_complete.total_steps` 表示逻辑步骤数，`step_events_count` 表示实际发送的 `step_update` 事件数量。
 
+## Phase 6 新增能力
+
+- 新增 `Meeting_Join_Skill`：校验并脱敏会议码，打开/激活腾讯会议，通过 `desktop_snapshot -> dref -> desktop_click_ref / desktop_type_ref` 主链路点击加入会议、输入会议码并验证状态。
+- 新增 `Meeting_Create_Quick_Skill`：打开/激活腾讯会议，通过 dref 点击“快速会议 / 创建会议 / 发起会议”，处理会前设置页并验证是否进入会议。
+- 新增 `agent/skills/meeting_common.py`：集中处理腾讯会议窗口关键词、登录/权限检测、CEF-like surface 检测、候选控件选择、入会名称和会前设置页识别。
+- 新增 `verify_meeting_entered`：基于结构化 desktop controls 判断 `JOINED / WAITING_ROOM / PRE_MEETING_SETTING / INVALID_MEETING_CODE / MEETING_PASSWORD_REQUIRED / LOGIN_REQUIRED / PERMISSION_REQUIRED / UNKNOWN / TIMEOUT`。
+- 新增 `backend/intent_parser.py`：支持 4-15 位会议码提取与校验，`1234` Demo 兼容并输出 `MEETING_CODE_TOO_SHORT` warning。
+- 预约/预定腾讯会议、填写会议主题仍走 `UnsupportedTargetSkill`，计划后续 Phase 实现。
+
 ## 支持的手机端输入示例
 
 ```text
@@ -159,8 +168,10 @@ http://电脑局域网IP:8000
 12. 输入“搜索一部热门电影并播放相关视频”，Chromium 应打开 B 站、输入“热门电影预告片”、进入搜索结果页、点击第一个安全视频结果、进入视频页并尝试播放验证。
 13. 输入“测试桌面自动化”，Windows Agent 应打开或激活记事本，返回 `snapshot_id`、`ref_count`、`refs_preview`，并输入固定测试文本。
 14. 输入“识别腾讯会议窗口”，Agent 只返回腾讯会议窗口控件摘要和候选控件，不加入、不创建、不输入会议码。
-15. 输入“加入腾讯会议，会议码1234”或“创建一个腾讯会议”，页面应说明该能力将在 Phase 6 实现。
-16. 随便输入一句话，应继续走 `Dummy_Skill` 并完成 Phase 1 风格模拟闭环。
+15. 输入“加入腾讯会议，会议码1234”，应进入 `Meeting_Join_Skill`，会议码在日志和前端中显示为 `<meeting_code:4 digits>`，并输出 `MEETING_CODE_TOO_SHORT` warning。
+16. 输入“创建一个腾讯会议”，应进入 `Meeting_Create_Quick_Skill`，通过 dref 优先点击“快速会议 / 创建会议 / 发起会议”。
+17. 输入“预约一个主题为项目评审的腾讯会议”，应继续进入 `UnsupportedTargetSkill`，不点击预定会议、不填写会议主题。
+18. 随便输入一句话，应继续走 `Dummy_Skill` 并完成 Phase 1 风格模拟闭环。
 
 ## Phase 4 验证
 
@@ -197,7 +208,9 @@ python agent/agent.py --gateway ws://127.0.0.1:8000/ws/agent
 
 当前尚未实现：
 
-- 真实腾讯会议控制
+- 预约/预定腾讯会议
+- 设置会议主题
+- 自动复制会议邀请信息
 - 截图识别
 - LLM 任务规划
 - 多 Agent 调度
@@ -220,4 +233,4 @@ python -m playwright install chromium
 手机端输入：测试浏览器搜索
 ```
 
-Phase 4 会尝试播放视频，但不会创建或加入腾讯会议。Phase 6 才会实现腾讯会议 Skills。
+Phase 4 会尝试播放视频。Phase 6 已新增腾讯会议加入和快速创建 Skills，但仍不实现预约会议。

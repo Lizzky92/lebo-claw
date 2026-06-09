@@ -52,6 +52,8 @@ ALLOWED_APPS: dict[str, dict[str, Any]] = {
         "allow_type": False,
         "allow_click": False,
         "probe_only": True,
+        "allow_meeting_code_input": True,
+        "allow_display_name_input": True,
     },
 }
 
@@ -254,7 +256,7 @@ def has_sensitive_input_hint(*parts: str | None) -> bool:
     return any(hint.lower() in haystack for hint in SENSITIVE_INPUT_HINTS)
 
 
-def validate_desktop_input_text(text: str, app_name: str | None = None) -> dict[str, str] | None:
+def validate_desktop_input_text(text: str, app_name: str | None = None, input_purpose: str | None = None) -> dict[str, str] | None:
     if len(text or "") > 200:
         return {
             "code": "PERMISSION_DENIED",
@@ -262,7 +264,26 @@ def validate_desktop_input_text(text: str, app_name: str | None = None) -> dict[
             "detail": "桌面输入文本超过 200 字符",
             "suggestion": "请缩短输入文本后重试",
         }
-    if app_name and not (get_allowed_app(app_name) or {}).get("allow_type"):
+    config = get_allowed_app(app_name)
+    if app_name == "tencent_meeting" and input_purpose == "meeting_code":
+        if re.fullmatch(r"\d{4,15}", text or ""):
+            return None
+        return {
+            "code": "PERMISSION_DENIED",
+            "internal_code": "MEETING_CODE_INPUT_BLOCKED",
+            "detail": "腾讯会议会议码输入只允许 4-15 位数字",
+            "suggestion": "请用户重新提供会议码",
+        }
+    if app_name == "tencent_meeting" and input_purpose == "display_name":
+        if re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .\-()（）]{1,50}", text or ""):
+            return None
+        return {
+            "code": "PERMISSION_DENIED",
+            "internal_code": "DISPLAY_NAME_INPUT_BLOCKED",
+            "detail": "腾讯会议显示名称包含不支持字符或超过 50 字符",
+            "suggestion": "请用户在电脑端手动填写显示名称",
+        }
+    if app_name and not (config or {}).get("allow_type"):
         return {
             "code": "PERMISSION_DENIED",
             "internal_code": "DESKTOP_TYPE_NOT_ALLOWED",

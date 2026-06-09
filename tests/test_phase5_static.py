@@ -119,31 +119,29 @@ class Phase5StaticTests(unittest.TestCase):
         self.assertNotIn("desktop_click_ref", text)
         self.assertNotIn("desktop_type_ref", text)
 
-    def test_phase6_meeting_inputs_are_hard_blocked(self) -> None:
-        inputs = [
-            "加入腾讯会议，会议码1234",
-            "加入会议 1234",
-            "输入会议码1234",
-            "进入会议",
-            "参加会议",
-            "创建一个腾讯会议",
-            "开一个腾讯会议",
-            "快速会议",
-            "马上开会",
-            "开会",
-            "预约一个主题为项目评审的腾讯会议",
-            "预定一个会议",
-            "预约明天下午3点的会议",
-            "搜索一部热门电影并播放相关视频",
-        ]
-        for user_input in inputs:
+    def test_phase6_meeting_inputs_route_to_real_skills(self) -> None:
+        expectations = {
+            "加入腾讯会议，会议码1234": "Meeting_Join_Skill",
+            "加入会议 1234": "Meeting_Join_Skill",
+            "输入会议码1234": "Meeting_Join_Skill",
+            "进入会议": "Meeting_Join_Skill",
+            "参加会议": "Meeting_Join_Skill",
+            "创建一个腾讯会议": "Meeting_Create_Quick_Skill",
+            "开一个腾讯会议": "Meeting_Create_Quick_Skill",
+            "快速会议": "Meeting_Create_Quick_Skill",
+            "马上开会": "Meeting_Create_Quick_Skill",
+            "开会": "Meeting_Create_Quick_Skill",
+            "预约一个主题为项目评审的腾讯会议": "UnsupportedTargetSkill",
+            "预定一个会议": "UnsupportedTargetSkill",
+            "预约明天下午3点的会议": "UnsupportedTargetSkill",
+            "搜索一部热门电影并播放相关视频": "Movie_Play_Skill",
+        }
+        for user_input, expected_skill in expectations.items():
             with self.subTest(user_input=user_input):
                 payload = build_skill_call("task-test", user_input)
-                if "电影" in user_input:
-                    self.assertEqual(payload["skill_name"], "Movie_Play_Skill")
-                else:
-                    self.assertEqual(payload["skill_name"], "UnsupportedTargetSkill")
-                    self.assertEqual(payload["params"]["target"], "meeting")
+                self.assertEqual(payload["skill_name"], expected_skill)
+                if "预约" in user_input or "预定" in user_input:
+                    self.assertEqual(payload["params"]["target"], "meeting_schedule")
 
     def test_tencent_probe_inputs_still_route_to_probe(self) -> None:
         for user_input in (
@@ -162,6 +160,13 @@ class Phase5StaticTests(unittest.TestCase):
             self.assertEqual(payload["skill_name"], "TencentMeetingProbeSkill")
 
     def test_meeting_business_intent_wins_over_probe_words(self) -> None:
+        expectations = {
+            "查找腾讯会议并加入": "Meeting_Join_Skill",
+            "识别腾讯会议后输入会议码1234": "Meeting_Join_Skill",
+            "探测腾讯会议并创建会议": "Meeting_Create_Quick_Skill",
+            "识别腾讯会议后进入会议": "Meeting_Join_Skill",
+            "查找腾讯会议后参加会议": "Meeting_Join_Skill",
+        }
         for user_input in (
             "查找腾讯会议并加入",
             "识别腾讯会议后输入会议码1234",
@@ -170,8 +175,7 @@ class Phase5StaticTests(unittest.TestCase):
             "查找腾讯会议后参加会议",
         ):
             payload = build_skill_call("task-test", user_input)
-            self.assertEqual(payload["skill_name"], "UnsupportedTargetSkill")
-            self.assertEqual(payload["params"]["target"], "meeting")
+            self.assertEqual(payload["skill_name"], expectations[user_input])
 
     def test_logger_sanitizes_nested_image_base64(self) -> None:
         payload = {"final_observation": {"screenshot_thumbnail": "data:image/webp;base64,abcdef"}}

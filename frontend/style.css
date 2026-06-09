@@ -190,7 +190,8 @@ button:disabled {
 }
 
 .browser-summary,
-.desktop-summary {
+.desktop-summary,
+.meeting-summary {
   display: grid;
   gap: 6px;
   border: 1px solid #bfdbfe;
@@ -205,6 +206,21 @@ button:disabled {
   border-color: #bbf7d0;
   background: #f0fdf4;
   color: #14532d;
+}
+
+.meeting-summary {
+  border-color: #fed7aa;
+  background: #fff7ed;
+  color: #7c2d12;
+}
+
+.warning-code {
+  width: fit-content;
+  border-radius: 6px;
+  padding: 3px 6px;
+  background: #fef3c7;
+  color: var(--warning);
+  font-size: 12px;
 }
 
 .phase-note {

@@ -5,6 +5,8 @@ from skills.browser_smoke_test_skill import BrowserSmokeTestSkill
 from skills.desktop_open_app_skill import DesktopOpenAppSkill
 from skills.desktop_smoke_test_skill import DesktopSmokeTestSkill
 from skills.dummy_skill import DummySkill
+from skills.meeting_create_quick_skill import MeetingCreateQuickSkill
+from skills.meeting_join_skill import MeetingJoinSkill
 from skills.movie_play_skill import MoviePlaySkill
 from skills.open_app_skill import OpenAppSkill
 from skills.open_url_skill import OpenUrlSkill
@@ -22,6 +24,8 @@ SKILL_REGISTRY = {
     "BrowserOpenSkill": BrowserOpenSkill(),
     "BrowserSmokeTestSkill": BrowserSmokeTestSkill(),
     "Movie_Play_Skill": MoviePlaySkill(),
+    "Meeting_Join_Skill": MeetingJoinSkill(),
+    "Meeting_Create_Quick_Skill": MeetingCreateQuickSkill(),
     "DesktopOpenAppSkill": DesktopOpenAppSkill(),
     "DesktopSmokeTestSkill": DesktopSmokeTestSkill(),
     "TencentMeetingProbeSkill": TencentMeetingProbeSkill(),

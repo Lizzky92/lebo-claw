@@ -22,6 +22,8 @@ from tools.desktop.desktop_tools import (
     desktop_wait_for_control,
     desktop_wait_for_window,
 )
+from tools.desktop.desktop_url_scheme import launch_meeting_url_scheme
+from tools.desktop.desktop_verify import verify_meeting_entered
 
 
 class AgentCore:
@@ -62,6 +64,8 @@ class AgentCore:
                 "desktop_wait_for_control",
                 "desktop_close_popup",
                 "desktop_find_control",
+                "verify_meeting_entered",
+                "launch_meeting_url_scheme",
             ],
             "max_steps_per_task": 20,
         }
@@ -235,6 +239,8 @@ class AgentCore:
             "desktop_wait_for_control": desktop_wait_for_control,
             "desktop_close_popup": desktop_close_popup,
             "desktop_find_control": desktop_find_control,
+            "verify_meeting_entered": verify_meeting_entered,
+            "launch_meeting_url_scheme": launch_meeting_url_scheme,
         }
         reporter = EventReporter(websocket_client, task_id, tool_name, start_time_perf)
         tool = tool_map.get(tool_name)

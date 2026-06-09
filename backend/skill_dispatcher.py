@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import re
 
+from intent_parser import extract_meeting_code, mask_meeting_code, validate_meeting_code
+from logger_utils import SensitiveDataFilter
+
 
 DEFAULT_MOVIE_KEYWORD = "热门电影预告片"
 MOVIE_CONTENT_WORDS = (
@@ -42,6 +45,34 @@ MEETING_BUSINESS_KEYWORDS = (
     "开会",
     "马上开会",
 )
+MEETING_JOIN_KEYWORDS = (
+    "加入",
+    "入会",
+    "会议码",
+    "输入会议码",
+    "会议号",
+    "进入会议",
+    "参加会议",
+    "meetingid",
+    "meetingcode",
+)
+MEETING_CREATE_KEYWORDS = (
+    "创建",
+    "创建会议",
+    "开一个",
+    "开个",
+    "快速会议",
+    "发起",
+    "马上开会",
+    "开会",
+)
+MEETING_SCHEDULE_KEYWORDS = (
+    "预约",
+    "预定",
+    "会议主题",
+    "填写主题",
+    "schedule",
+)
 PROBE_MEETING_KEYWORDS = (
     "探测",
     "识别",
@@ -70,12 +101,24 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
     skill_name = "Dummy_Skill"
     params = {}
 
-    if "测试桌面" in cleaned or "桌面自动化" in cleaned or "desktopsmoke" in cleaned:
+    if "测试桌面" in cleaned or "桌面自动化" in cleaned or "测试桌面控件" in cleaned or "desktopsmoke" in cleaned:
         skill_name = "DesktopSmokeTestSkill"
         params = {"app_name": "notepad", "text": "LEBO CLAW desktop smoke test"}
-    elif _contains_meeting_business_intent(cleaned):
+    elif _contains_meeting_schedule_intent(cleaned):
         skill_name = "UnsupportedTargetSkill"
-        params = {"target": "meeting", "planned_phase": "Phase 6"}
+        params = {"target": "meeting_schedule", "planned_phase": "Phase 7"}
+    elif _contains_meeting_join_intent(cleaned, user_input):
+        meeting_code = extract_meeting_code(user_input)
+        is_valid, warning = validate_meeting_code(meeting_code)
+        skill_name = "Meeting_Join_Skill"
+        params = {
+            "meeting_code": meeting_code,
+            "display_name": None,
+            "warning": warning if is_valid else None,
+        }
+    elif _contains_meeting_create_intent(cleaned):
+        skill_name = "Meeting_Create_Quick_Skill"
+        params = {"display_name": None}
     elif _contains_meeting_probe_intent(cleaned):
         skill_name = "TencentMeetingProbeSkill"
         params = {"app_name": "tencent_meeting"}
@@ -118,12 +161,16 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
         }
 
     extracted_keyword = params.get("keyword") if skill_name == "Movie_Play_Skill" else None
+    safe_params = SensitiveDataFilter.sanitize(params)
+    safe_user_text = SensitiveDataFilter.sanitize({"raw_user_text": user_input})["raw_user_text"]
+    if skill_name == "Meeting_Join_Skill" and params.get("meeting_code"):
+        safe_params = {**safe_params, "meeting_code": mask_meeting_code(params.get("meeting_code"))}
     print(
         "[dispatcher] "
-        f"raw_user_text={user_input!r} "
+        f"raw_user_text={safe_user_text!r} "
         f"detected_intent={skill_name} "
         f"extracted_keyword={extracted_keyword!r} "
-        f"final_params={params!r}"
+        f"final_params={safe_params!r}"
     )
 
     return {
@@ -131,8 +178,8 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
         "task_id": task_id,
         "skill_name": skill_name,
         "params": params,
-        "observation_level": "full" if skill_name in {"DesktopOpenAppSkill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill"} else "light",
-        "timeout_ms": 90000 if skill_name in {"Movie_Play_Skill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill"} else 60000,
+        "observation_level": "full" if skill_name in {"DesktopOpenAppSkill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill", "Meeting_Join_Skill", "Meeting_Create_Quick_Skill"} else "light",
+        "timeout_ms": 90000 if skill_name in {"Movie_Play_Skill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill", "Meeting_Join_Skill", "Meeting_Create_Quick_Skill"} else 60000,
     }
 
 
@@ -261,6 +308,22 @@ def _contains_meeting_business_intent(cleaned: str) -> bool:
     if "开会" in cleaned or "马上开会" in cleaned:
         return True
     return any(word in cleaned for word in MEETING_WORDS) and any(keyword in cleaned for keyword in MEETING_BUSINESS_KEYWORDS)
+
+
+def _contains_meeting_schedule_intent(cleaned: str) -> bool:
+    return _contains_meeting_intent(cleaned) and any(keyword in cleaned for keyword in MEETING_SCHEDULE_KEYWORDS)
+
+
+def _contains_meeting_join_intent(cleaned: str, user_input: str) -> bool:
+    if extract_meeting_code(user_input):
+        return True
+    return any(token in cleaned for token in ("加入腾讯会议", "加入会议", "加入", "进入腾讯会议", "进入会议", "参加腾讯会议", "参加会议", "入会"))
+
+
+def _contains_meeting_create_intent(cleaned: str) -> bool:
+    if not (_contains_meeting_intent(cleaned) or "开会" in cleaned or "马上开会" in cleaned or "快速会议" in cleaned):
+        return False
+    return any(keyword in cleaned for keyword in MEETING_CREATE_KEYWORDS)
 
 
 def _contains_meeting_probe_intent(cleaned: str) -> bool:

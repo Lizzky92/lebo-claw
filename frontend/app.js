@@ -67,6 +67,11 @@ function appendTimeline(message, kind = 'info', details = {}) {
       content.appendChild(desktopSummary);
     }
 
+    const meetingSummary = buildMeetingSummary(details.observation);
+    if (meetingSummary) {
+      content.appendChild(meetingSummary);
+    }
+
     if (details.observation.screenshot_thumbnail) {
       const image = document.createElement('img');
       image.className = 'screenshot-thumb';
@@ -94,8 +99,26 @@ function buildHumanConfirmationCard(message) {
   card.appendChild(title);
 
   const context = document.createElement('pre');
-  context.textContent = JSON.stringify(message.pause_context || {}, null, 2);
+  context.textContent = JSON.stringify(
+    {
+      reason: message.reason,
+      resume_point: message.resume_point,
+      previous_safe_checkpoint: message.previous_safe_checkpoint,
+      pause_context: message.pause_context || null,
+      error: message.observation?.error || null,
+    },
+    null,
+    2,
+  );
   card.appendChild(context);
+
+  if (message.observation?.screenshot_thumbnail) {
+    const image = document.createElement('img');
+    image.className = 'screenshot-thumb';
+    image.alt = 'Windows desktop snapshot';
+    image.src = message.observation.screenshot_thumbnail;
+    card.appendChild(image);
+  }
 
   const actions = document.createElement('div');
   actions.className = 'human-actions';
@@ -235,6 +258,42 @@ function buildDesktopSummary(observation) {
   return summary;
 }
 
+function buildMeetingSummary(observation) {
+  const meeting = observation?.data?.meeting;
+  if (!meeting) {
+    return null;
+  }
+
+  const summary = document.createElement('div');
+  summary.className = 'meeting-summary';
+  const fields = [
+    ['task_type', meeting.task_type],
+    ['current_state', meeting.current_state],
+    ['entered_meeting', meeting.entered_meeting],
+    ['need_user_action', meeting.need_user_action],
+    ['meeting_code', meeting.meeting_code_masked],
+    ['warning', meeting.warning],
+  ];
+
+  fields.forEach(([label, value]) => {
+    if (value === undefined || value === null || value === '') {
+      return;
+    }
+    const row = document.createElement('div');
+    row.textContent = `${label}: ${value}`;
+    summary.appendChild(row);
+  });
+
+  if (meeting.warning_detail) {
+    const warning = document.createElement('code');
+    warning.className = 'warning-code';
+    warning.textContent = `warning=${meeting.warning_detail.code}`;
+    summary.appendChild(warning);
+  }
+
+  return summary;
+}
+
 function setAgentStatus(status, agentId) {
   agentOnline = status === 'online';
   agentDot.className = `status-dot ${agentOnline ? 'online' : 'offline'}`;
@@ -339,8 +398,9 @@ function connectMobileSocket() {
         status: 'waiting_human_confirmation',
         timestamp: message.timestamp,
         humanConfirmation: message,
-        errorCode: message.pause_context?.last_error?.code,
-        internalCode: message.pause_context?.last_error?.internal_code,
+        observation: message.observation,
+        errorCode: message.observation?.error?.code || message.pause_context?.last_error?.code,
+        internalCode: message.observation?.error?.internal_code || message.pause_context?.last_error?.internal_code,
       });
     }
   });
