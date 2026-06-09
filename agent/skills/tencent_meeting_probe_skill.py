@@ -79,8 +79,22 @@ MEETING_CANDIDATE_PATTERNS = {
     },
 }
 
-BUSINESS_CONTROL_TYPES = {"Button", "Edit", "ComboBox", "MenuItem"}
 HUMAN_CONFIRMATION_TIMEOUT_MS = 120000
+WINDOW_CHROME_NAME_TOKENS = (
+    "最小化",
+    "最大化",
+    "还原",
+    "关闭",
+    "minimize",
+    "maximize",
+    "restore",
+    "close",
+)
+WINDOW_CHROME_CONTROL_TYPES = {"Button", "TitleBar", "MenuBar", "Window"}
+CANDIDATE_EMPTY_REASON = (
+    "已识别腾讯会议窗口，但未发现加入会议/快速会议/预约会议/会议号等业务候选控件；"
+    "可能是 Qt/CEF/Chromium 渲染未暴露给 UIA/Win32"
+)
 
 
 class TencentMeetingProbeSkill(BaseSkill):
@@ -166,8 +180,7 @@ class TencentMeetingProbeSkill(BaseSkill):
         desktop["candidate_count"] = len(desktop["meeting_candidates"])
         desktop["phase_boundary"] = "Phase 5 仅识别控件，Phase 6 才会加入、创建或预约腾讯会议"
 
-        cef_like = self._cef_like_surface(desktop)
-        if cef_like and desktop.get("backend") == "uia":
+        if self._business_controls_not_exposed(desktop) and desktop.get("backend") == "uia":
             win32_snapshot = desktop_snapshot(window_handle=handle, include_screenshot=True, backend="win32")
             if win32_snapshot.status == "success":
                 data = dict(win32_snapshot.data)
@@ -181,10 +194,10 @@ class TencentMeetingProbeSkill(BaseSkill):
                 snapshot = win32_snapshot
 
         desktop["summary"] = self._summary(desktop)
-        if desktop["summary"]["cef_like_surface_detected"] and not desktop["meeting_candidates"]:
+        if desktop["summary"].get("business_controls_not_exposed") and not desktop["meeting_candidates"]:
             desktop["warning"] = {
-                "code": "CEF_LIKE_SURFACE_DETECTED",
-                "detail": "可能是 CEF/Chromium 渲染，UIA/win32 未暴露内部会议按钮",
+                "code": "CEF_LIKE_SURFACE_DETECTED" if desktop["summary"].get("cef_like_surface_detected") else "MEETING_CANDIDATES_EMPTY",
+                "detail": CANDIDATE_EMPTY_REASON,
                 "suggestion": "Phase 6 可在人工确认或官方协议能力补齐后继续，不使用 OCR、图像识别或固定坐标绕过",
             }
         return snapshot, data
@@ -302,6 +315,7 @@ class TencentMeetingProbeSkill(BaseSkill):
                         detail={"attempt": attempt, "matched_keyword": matched_keyword, "checked_keywords": keywords},
                     )
                     return result
+            # Keep polling cooperative so the Agent heartbeat and mobile WebSocket can continue while this async Skill waits.
             await asyncio.sleep(interval_ms / 1000)
 
         duration_ms = int((time.perf_counter() - start) * 1000)
@@ -364,18 +378,34 @@ class TencentMeetingProbeSkill(BaseSkill):
         return None
 
     def _cef_like_surface(self, desktop: dict[str, Any]) -> bool:
+        return self._business_controls_not_exposed(desktop) and self._interactable_controls_are_window_chrome_only(desktop)
+
+    def _business_controls_not_exposed(self, desktop: dict[str, Any]) -> bool:
         controls = desktop.get("controls") or []
         if desktop.get("meeting_candidates"):
             return False
-        controls_count = len(controls)
-        business_interactable_count = sum(
-            1
-            for control in controls
-            if control.get("interactable") is True and str(control.get("control_type") or "") in BUSINESS_CONTROL_TYPES
-        )
-        if controls_count <= 2:
+        return not any(self._looks_like_meeting_business_control(control) for control in controls)
+
+    def _looks_like_meeting_business_control(self, control: dict[str, Any]) -> bool:
+        for candidate_type, pattern in MEETING_CANDIDATE_PATTERNS.items():
+            if self._match_candidate(control, candidate_type, pattern):
+                return True
+        return False
+
+    def _interactable_controls_are_window_chrome_only(self, desktop: dict[str, Any]) -> bool:
+        controls = desktop.get("controls") or []
+        interactable_controls = [control for control in controls if control.get("interactable") is True]
+        if not interactable_controls:
             return True
-        if controls_count <= 5 and business_interactable_count == 0:
+        return all(self._is_window_chrome_control(control) for control in interactable_controls)
+
+    def _is_window_chrome_control(self, control: dict[str, Any]) -> bool:
+        name = str(control.get("name") or "").strip().lower()
+        control_type = str(control.get("control_type") or "")
+        class_name = str(control.get("class_name") or "").lower()
+        if any(token in name for token in WINDOW_CHROME_NAME_TOKENS):
+            return True
+        if control_type in WINDOW_CHROME_CONTROL_TYPES and ("titlebar" in class_name or "caption" in class_name):
             return True
         return False
 
@@ -385,6 +415,7 @@ class TencentMeetingProbeSkill(BaseSkill):
         fallbacks = desktop.get("fallbacks") or []
         uia_fallback_attempted = any(item.get("from") == "uia" for item in fallbacks)
         win32_fallback_attempted = any(item.get("to") == "win32" for item in fallbacks) or desktop.get("backend") == "win32"
+        business_controls_not_exposed = self._business_controls_not_exposed(desktop)
         cef_like = self._cef_like_surface(desktop)
         summary = {
             "backend": desktop.get("backend"),
@@ -399,11 +430,12 @@ class TencentMeetingProbeSkill(BaseSkill):
             "permission_required": False,
             "uia_fallback_attempted": uia_fallback_attempted,
             "win32_fallback_attempted": win32_fallback_attempted,
+            "business_controls_not_exposed": business_controls_not_exposed,
             "cef_like_surface_detected": cef_like and not candidates,
             "class_names": sorted({str(control.get("class_name") or "") for control in controls if control.get("class_name")}),
         }
-        if not candidates and summary["cef_like_surface_detected"]:
-            summary["candidate_empty_reason"] = "可能是 CEF/Chromium 渲染，UIA/win32 未暴露内部会议按钮"
+        if not candidates and business_controls_not_exposed:
+            summary["candidate_empty_reason"] = CANDIDATE_EMPTY_REASON
         return summary
 
     async def _step(self, ctx: SkillContext, index: int, total: int, name: str, message: str, result_or_coro) -> ToolResult:

@@ -28,6 +28,8 @@ MEETING_BUSINESS_KEYWORDS = (
     "会议码",
     "输入会议码",
     "会议号",
+    "进入会议",
+    "参加会议",
     "创建",
     "开一个",
     "开个",
@@ -41,16 +43,17 @@ MEETING_BUSINESS_KEYWORDS = (
     "马上开会",
 )
 PROBE_MEETING_KEYWORDS = (
-    "探测腾讯会议",
-    "识别腾讯会议",
-    "查找腾讯会议",
+    "探测",
+    "识别",
+    "查找",
+    "查看控件",
+    "检查控件",
     "查看腾讯会议控件",
     "检查腾讯会议控件",
-    "识别腾讯会议控件",
     "查看腾讯会议窗口",
     "扫描腾讯会议窗口",
-    "腾讯会议控件探测",
-    "腾讯会议窗口探测",
+    "窗口探测",
+    "控件探测",
 )
 
 
@@ -261,7 +264,7 @@ def _contains_meeting_business_intent(cleaned: str) -> bool:
 
 
 def _contains_meeting_probe_intent(cleaned: str) -> bool:
-    return any(keyword in cleaned for keyword in PROBE_MEETING_KEYWORDS)
+    return _contains_meeting_intent(cleaned) and any(keyword in cleaned for keyword in PROBE_MEETING_KEYWORDS)
 
 
 def _contains_movie_play_intent(cleaned: str) -> bool:

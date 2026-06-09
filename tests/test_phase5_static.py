@@ -124,6 +124,8 @@ class Phase5StaticTests(unittest.TestCase):
             "加入腾讯会议，会议码1234",
             "加入会议 1234",
             "输入会议码1234",
+            "进入会议",
+            "参加会议",
             "创建一个腾讯会议",
             "开一个腾讯会议",
             "快速会议",
@@ -164,6 +166,8 @@ class Phase5StaticTests(unittest.TestCase):
             "查找腾讯会议并加入",
             "识别腾讯会议后输入会议码1234",
             "探测腾讯会议并创建会议",
+            "识别腾讯会议后进入会议",
+            "查找腾讯会议后参加会议",
         ):
             payload = build_skill_call("task-test", user_input)
             self.assertEqual(payload["skill_name"], "UnsupportedTargetSkill")
@@ -256,7 +260,22 @@ class Phase5StaticTests(unittest.TestCase):
 
     def test_cef_like_surface_is_result_oriented(self) -> None:
         skill = TencentMeetingProbeSkill()
-        self.assertTrue(skill._cef_like_surface({"controls": [{"control_type": "Window", "interactable": True}]}))
+        self.assertTrue(
+            skill._cef_like_surface(
+                {
+                    "controls": [
+                        {"name": "最小化", "control_type": "Button", "interactable": True},
+                        {"name": "最大化", "control_type": "Button", "interactable": True},
+                        {"name": "关闭", "control_type": "Button", "interactable": True},
+                        {"name": "BaseDialog", "control_type": "Pane", "class_name": "BaseDialog", "interactable": False},
+                        {"name": "QFWidget", "control_type": "Pane", "class_name": "QFWidget", "interactable": False},
+                        {"name": "NXViewRoot", "control_type": "Pane", "class_name": "NXViewRoot", "interactable": False},
+                        {"name": "NXQtImage", "control_type": "Image", "class_name": "NXQtImage", "interactable": False},
+                        {"name": "NXQtText", "control_type": "Text", "class_name": "NXQtText", "interactable": False},
+                    ]
+                }
+            )
+        )
         self.assertFalse(
             skill._cef_like_surface(
                 {
@@ -301,6 +320,32 @@ class Phase5StaticTests(unittest.TestCase):
                 }
             )
         )
+
+    def test_meeting_empty_candidate_summary_marks_business_controls_not_exposed(self) -> None:
+        skill = TencentMeetingProbeSkill()
+        desktop = {
+            "backend": "uia",
+            "snapshot_id": "dsnap-0001",
+            "controls": [
+                {"name": "最小化", "control_type": "Button", "interactable": True},
+                {"name": "最大化", "control_type": "Button", "interactable": True},
+                {"name": "关闭", "control_type": "Button", "interactable": True},
+                {"name": "BaseDialog", "control_type": "Pane", "class_name": "BaseDialog", "interactable": False},
+                {"name": "QFWidget", "control_type": "Pane", "class_name": "QFWidget", "interactable": False},
+                {"name": "NXViewRoot", "control_type": "Pane", "class_name": "NXViewRoot", "interactable": False},
+                {"name": "NXQtImage", "control_type": "Image", "class_name": "NXQtImage", "interactable": False},
+                {"name": "NXQtText", "control_type": "Text", "class_name": "NXQtText", "interactable": False},
+            ],
+            "meeting_candidates": [],
+        }
+
+        summary = skill._summary(desktop)
+
+        self.assertTrue(summary["business_controls_not_exposed"])
+        self.assertTrue(summary["cef_like_surface_detected"])
+        self.assertEqual(summary["candidate_count"], 0)
+        self.assertEqual(summary["candidate_types"], [])
+        self.assertIn("已识别腾讯会议窗口", summary["candidate_empty_reason"])
 
 
 if __name__ == "__main__":
