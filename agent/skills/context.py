@@ -36,6 +36,8 @@ class EventReporter:
         status: str,
         message: str,
         progress: dict[str, Any] | None = None,
+        screenshot_thumbnail: str | None = None,
+        screenshot_unavailable_reason: str | None = None,
     ) -> None:
         payload = {
             "type": "step_update",
@@ -45,7 +47,7 @@ class EventReporter:
             "step_name": step_name,
             "status": status,
             "message": message,
-            "screenshot_thumbnail": None,
+            "screenshot_thumbnail": screenshot_thumbnail,
             "progress": progress
             or {
                 "current_step": step_index,
@@ -54,21 +56,28 @@ class EventReporter:
             },
             "timestamp": int(time.time() * 1000),
         }
+        if screenshot_unavailable_reason:
+            payload["screenshot_unavailable_reason"] = screenshot_unavailable_reason
         await self.websocket_client.send_json(payload)
 
     def build_observation(
         self,
         data: dict[str, Any] | None = None,
         error: dict[str, str] | None = None,
+        screenshot_thumbnail: str | None = None,
+        screenshot_unavailable_reason: str | None = None,
     ) -> dict[str, Any]:
-        return {
+        observation = {
             "level": "light",
-            "screenshot_thumbnail": None,
+            "screenshot_thumbnail": screenshot_thumbnail,
             "active_window_title": None,
             "data": data or {},
             "error": error,
             "timestamp": int(time.time() * 1000),
         }
+        if screenshot_unavailable_reason:
+            observation["screenshot_unavailable_reason"] = screenshot_unavailable_reason
+        return observation
 
     def get_total_duration_ms(self) -> int:
         return ceil((time.perf_counter() - self.start_time_perf) * 1000)

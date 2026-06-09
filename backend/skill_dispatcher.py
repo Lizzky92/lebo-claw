@@ -4,6 +4,24 @@ import re
 
 
 DEFAULT_MOVIE_KEYWORD = "热门电影预告片"
+MOVIE_CONTENT_WORDS = (
+    "教程",
+    "电影",
+    "预告片",
+    "mv",
+    "评测",
+    "解说",
+    "决赛",
+    "比赛",
+    "发布会",
+    "课程",
+    "演讲",
+    "demo",
+    "实战",
+    "世界杯",
+)
+MOVIE_PLAY_VERBS = ("播放", "观看", "看一下", "给我放", "放")
+MOVIE_SEARCH_VERBS = ("搜索", "搜一下", "搜", "找一下", "找", "打开")
 
 
 def normalize_user_input(user_input: str) -> str:
@@ -57,6 +75,15 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
             "max_result_index": 1,
         }
 
+    extracted_keyword = params.get("keyword") if skill_name == "Movie_Play_Skill" else None
+    print(
+        "[dispatcher] "
+        f"raw_user_text={user_input!r} "
+        f"detected_intent={skill_name} "
+        f"extracted_keyword={extracted_keyword!r} "
+        f"final_params={params!r}"
+    )
+
     return {
         "type": "skill_call",
         "task_id": task_id,
@@ -96,13 +123,13 @@ def _strip_movie_request_words(text: str) -> str:
     prefix_pattern = (
         r"^(?:"
         r"请|麻烦|帮我|给我|替我|我想|想|我要|"
-        r"打开|播放|搜索|搜一下|搜|查找|找一下|找|看一下|看看|看"
+        r"打开|播放|观看|搜索|搜一下|搜|查找|找一下|找|看一下|看看|看|放"
         r")+"
     )
     candidate = re.sub(prefix_pattern, "", candidate, flags=re.IGNORECASE).strip()
 
     suffix_patterns = (
-        r"(?:并播放|然后播放|播放一下|给我看看|给我看|看看|一下)$",
+        r"(?:并播放|然后播放|播放一下|观看一下|给我看看|给我看|看看|一下|了)$",
         r"(?:相关视频|视频)$",
     )
     changed = True
@@ -115,7 +142,8 @@ def _strip_movie_request_words(text: str) -> str:
                 changed = True
 
     candidate = re.sub(r"(?:在|去)?(?:b站|哔哩哔哩|bilibili)(?:上)?", " ", candidate, flags=re.IGNORECASE)
-    candidate = re.sub(r"(?:搜索|搜|查找|找|播放|打开|看)", " ", candidate, flags=re.IGNORECASE)
+    candidate = re.sub(r"(?:并播放|给我放|搜索|搜一下|搜|查找|找一下|找|播放|观看|看一下|打开|放)", " ", candidate, flags=re.IGNORECASE)
+    candidate = re.sub(r"(?<![A-Za-z])的(?![A-Za-z])", " ", candidate)
     return candidate
 
 
@@ -128,6 +156,14 @@ def _normalize_movie_keyword(keyword: str) -> str | None:
     cleaned = re.sub(r"[，,。！!？?：:；;、/|]+", " ", cleaned)
     cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])预告片", r"\1 预告片", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])评测", r"\1 评测", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])教程", r"\1 教程", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])电影", r"\1 电影", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])决赛", r"\1 决赛", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])比赛", r"\1 比赛", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])发布会", r"\1 发布会", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])课程", r"\1 课程", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])演讲", r"\1 演讲", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])实战", r"\1 实战", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])MV\b", r"\1 MV", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\bmv\b", "MV", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"(?:^|\s)(?:相关)?视频(?:\s|$)", " ", cleaned, flags=re.IGNORECASE)
@@ -165,21 +201,9 @@ def _contains_meeting_intent(cleaned: str) -> bool:
 
 
 def _contains_movie_play_intent(cleaned: str) -> bool:
-    content_hit = any(
-        token in cleaned
-        for token in (
-            "电影",
-            "预告片",
-            "视频",
-            "b站视频",
-            "相关视频",
-            "哔哩哔哩视频",
-            "mv",
-            "评测",
-            "世界杯",
-            "决赛",
-            "体育",
-        )
-    )
-    action_hit = any(token in cleaned for token in ("搜索", "播放", "找", "打开", "看"))
-    return content_hit and action_hit
+    content_hit = any(token in cleaned for token in MOVIE_CONTENT_WORDS)
+    play_hit = any(token in cleaned for token in MOVIE_PLAY_VERBS)
+    search_hit = any(token in cleaned for token in MOVIE_SEARCH_VERBS)
+    if play_hit:
+        return True
+    return search_hit and content_hit

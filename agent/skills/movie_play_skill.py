@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 from typing import Any
 from urllib.parse import quote_plus
@@ -117,6 +118,11 @@ class MoviePlaySkill(BaseSkill):
         if self._is_search_result_url(search_url):
             await state.step(5, "校验搜索结果页", "done", f"已进入搜索结果页：{search_url}")
         else:
+            data["enter_failed"] = {
+                "before_search_url": before_search_url,
+                "after_enter_url": search_url,
+            }
+            print(f"[movie_play] enter_failed {data['enter_failed']}")
             await state.step(5, "校验搜索结果页", "warning", "Enter 后页面未跳转，尝试点击搜索按钮")
             button_snapshot = await state.tool("browser_snapshot", browser_snapshot())
             if await self._maybe_circuit_break(ctx, state, data):
@@ -140,8 +146,18 @@ class MoviePlaySkill(BaseSkill):
                         return
                     search_url = self._current_url()
                     data["search_url_after_button"] = search_url
+                else:
+                    data["button_click_failed"] = {
+                        "message": click_search_result.message,
+                        "error": click_search_result.error,
+                    }
+                    print(f"[movie_play] button_click_failed {data['button_click_failed']}")
             else:
-                data["search_button_missing"] = self._search_failure_detail(button_snapshot.data)
+                data["button_click_skipped"] = {
+                    "reason": "reliable_search_button_not_found",
+                    "detail": self._search_failure_detail(button_snapshot.data),
+                }
+                print(f"[movie_play] button_click_skipped {data['button_click_skipped']}")
 
             if self._is_search_result_url(search_url):
                 await state.step(6, "点击搜索按钮", "done", f"已通过搜索按钮进入搜索结果页：{search_url}")
@@ -155,6 +171,8 @@ class MoviePlaySkill(BaseSkill):
                     "after_button_url": data.get("search_url_after_button") or self._current_url(),
                 }
                 data["fallbacks"].append(fallback)
+                data["search_url_fallback_used"] = fallback
+                print(f"[movie_play] search_url_fallback_used {fallback}")
                 await state.step(6, "搜索按钮未生效，使用 URL fallback", "warning", "Enter 和搜索按钮均未触发跳转，使用搜索结果页 URL 兜底")
                 fallback_open = await state.tool("browser_open", browser_open(fallback_url))
                 if await self._fail_or_break(ctx, state, fallback_open, data, 6):
@@ -196,6 +214,7 @@ class MoviePlaySkill(BaseSkill):
             )
             return
         state.checkpoint = "SEARCH_RESULT_PAGE_LOADED"
+        await self._capture_thumbnail(state, data, "search_results_page")
         await state.step(7, "识别搜索结果", "done", f"已选择视频结果 ref={video_ref['ref']}")
 
         click_result = await state.tool(
@@ -237,7 +256,7 @@ class MoviePlaySkill(BaseSkill):
         snapshot_url = (video_snapshot.data or {}).get("url") or self._current_url()
         active_page_url = snapshot_url or active_page_url
         data["active_page_url_after_snapshot"] = active_page_url
-        if video_snapshot.status != "success" or not self._is_video_url(active_page_url):
+        if not self._is_video_url(active_page_url):
             await asyncio.sleep(2)
             video_snapshot = await state.tool("browser_snapshot", browser_snapshot())
             if await self._maybe_circuit_break(ctx, state, data):
@@ -245,7 +264,7 @@ class MoviePlaySkill(BaseSkill):
             snapshot_url = (video_snapshot.data or {}).get("url") or self._current_url()
             active_page_url = snapshot_url or active_page_url
             data["active_page_url_after_retry_snapshot"] = active_page_url
-        if video_snapshot.status != "success" or not self._is_video_url(active_page_url):
+        if not self._is_video_url(active_page_url):
             detail = {
                 **(video_snapshot.data or {}),
                 "active_page_url": active_page_url,
@@ -254,10 +273,33 @@ class MoviePlaySkill(BaseSkill):
             }
             await self._complete_internal_error(ctx, state, "VIDEO_PAGE_LOAD_TIMEOUT", "点击结果后未切换到视频详情页", data, detail, 7)
             return
-        state.current_snapshot_id = video_snapshot.data.get("snapshot_id")
         data["video_url"] = active_page_url
-        data["video_title"] = video_snapshot.data.get("title")
+        if video_snapshot.status == "success":
+            state.current_snapshot_id = video_snapshot.data.get("snapshot_id")
+            data["video_title"] = video_snapshot.data.get("title")
+        else:
+            data["video_snapshot_error"] = {
+                "status": video_snapshot.status,
+                "message": video_snapshot.message,
+                "error": video_snapshot.error,
+            }
         state.checkpoint = "VIDEO_PAGE_LOADED"
+        await self._capture_thumbnail(state, data, "video_page")
+        if video_snapshot.status != "success":
+            await state.step(9, "识别视频页", "warning", "已进入视频页，但 snapshot 失败；按视频 URL 成功标准继续")
+            observation = ctx.reporter.build_observation(
+                data=data,
+                error=video_snapshot.error,
+                screenshot_thumbnail=state.screenshot_thumbnail,
+                screenshot_unavailable_reason=state.screenshot_unavailable_reason,
+            )
+            await ctx.reporter.send_task_complete(
+                status="success",
+                message="已打开视频页，可能需要用户手动播放或登录",
+                final_observation=observation,
+                total_steps=state.step_updates,
+            )
+            return
         await state.step(9, "识别视频页", "done", "已进入视频页并生成 snapshot")
 
         play_result = await state.tool(
@@ -286,7 +328,11 @@ class MoviePlaySkill(BaseSkill):
         state.checkpoint = "PLAYBACK_ATTEMPTED"
         if play_result.status == "success":
             await state.step(10, "任务完成", "done", play_result.message)
-            observation = ctx.reporter.build_observation(data=data)
+            observation = ctx.reporter.build_observation(
+                data=data,
+                screenshot_thumbnail=state.screenshot_thumbnail,
+                screenshot_unavailable_reason=state.screenshot_unavailable_reason,
+            )
             await ctx.reporter.send_task_complete(
                 status="success",
                 message="已打开视频页，可能需要用户手动播放或登录",
@@ -296,7 +342,12 @@ class MoviePlaySkill(BaseSkill):
             return
 
         await state.step(10, "任务完成", "warning", "已打开视频页，可能需要用户手动播放或登录")
-        observation = ctx.reporter.build_observation(data=data, error=play_result.error)
+        observation = ctx.reporter.build_observation(
+            data=data,
+            error=play_result.error,
+            screenshot_thumbnail=state.screenshot_thumbnail,
+            screenshot_unavailable_reason=state.screenshot_unavailable_reason,
+        )
         await ctx.reporter.send_task_complete(
             status="success",
             message="已打开视频页，可能需要用户手动播放或登录",
@@ -345,9 +396,14 @@ class MoviePlaySkill(BaseSkill):
     ) -> None:
         error = _map_error(internal_code, message)
         data.update({"last_data": extra_data})
-        observation = ctx.reporter.build_observation(data=data, error=error)
-        await ctx.reporter.send_step_update(total_steps, "Movie_Play_Skill 失败", "failed", message)
-        state.step_updates += 1
+        await self._capture_thumbnail(state, data, "failure_page")
+        observation = ctx.reporter.build_observation(
+            data=data,
+            error=error,
+            screenshot_thumbnail=state.screenshot_thumbnail,
+            screenshot_unavailable_reason=state.screenshot_unavailable_reason,
+        )
+        await state.step(total_steps, "Movie_Play_Skill 失败", "failed", message)
         await ctx.reporter.send_task_complete(
             status="failed",
             message=message,
@@ -363,9 +419,14 @@ class MoviePlaySkill(BaseSkill):
         data: dict[str, Any],
         total_steps: int,
     ) -> None:
-        observation = ctx.reporter.build_observation(data={**data, **(result.data or {})}, error=result.error)
-        await ctx.reporter.send_step_update(total_steps, "Movie_Play_Skill 失败", "failed", result.message)
-        state.step_updates += 1
+        await self._capture_thumbnail(state, data, "failure_page")
+        observation = ctx.reporter.build_observation(
+            data={**data, **(result.data or {})},
+            error=result.error,
+            screenshot_thumbnail=state.screenshot_thumbnail,
+            screenshot_unavailable_reason=state.screenshot_unavailable_reason,
+        )
+        await state.step(total_steps, "Movie_Play_Skill 失败", "failed", result.message)
         await ctx.reporter.send_task_complete(
             status="failed",
             message=result.message,
@@ -395,7 +456,13 @@ class MoviePlaySkill(BaseSkill):
         }
         await ctx.reporter.websocket_client.send_json(payload)
         await self._human_confirmation(ctx, state, error, "AFTER_CIRCUIT_BREAKER")
-        observation = ctx.reporter.build_observation(data=data, error=error)
+        await self._capture_thumbnail(state, data, "failure_page")
+        observation = ctx.reporter.build_observation(
+            data=data,
+            error=error,
+            screenshot_thumbnail=state.screenshot_thumbnail,
+            screenshot_unavailable_reason=state.screenshot_unavailable_reason,
+        )
         await ctx.reporter.send_task_complete(
             status="failed",
             message="任务触发熔断，已停止自动执行",
@@ -468,51 +535,44 @@ class MoviePlaySkill(BaseSkill):
     ) -> dict[str, Any] | None:
         refs = snapshot_data.get("refs_preview") or []
         explicit_matches: list[tuple[int, dict[str, Any]]] = []
-        proximity_matches: list[tuple[int, dict[str, Any]]] = []
-        search_box = (search_ref or {}).get("bounding_box") or {}
+        excluded_tokens = (
+            "account",
+            "big",
+            "大会员",
+            "会员购",
+            "下载客户端",
+            "下载",
+            "登录",
+            "支付",
+            "广告",
+            "app.bilibili.com",
+            "account.bilibili.com",
+        )
 
         for index, item in enumerate(refs):
             role = str(item.get("role") or "").lower()
-            haystack = " ".join(str(item.get(key) or "") for key in ("name", "text", "href")).lower()
-            if role not in {"button", "link"}:
+            label_haystack = " ".join(str(item.get(key) or "") for key in ("name", "text")).lower()
+            full_haystack = " ".join(str(item.get(key) or "") for key in ("name", "text", "href")).lower()
+            if role != "button":
                 continue
             if not item.get("visible") or not item.get("enabled") or not item.get("interactable"):
                 continue
-            if any(blocked in haystack for blocked in ("登录", "支付", "会员购", "下载", "广告")):
+            if any(blocked in full_haystack for blocked in excluded_tokens):
                 continue
 
             box = item.get("bounding_box") or {}
             y = int(box.get("y") or 9999)
             score = 0
-            if "搜索" in haystack or "search" in haystack:
+            if "搜索" in label_haystack or "search" in label_haystack:
                 score += 10
             if y <= 180:
                 score += 2
-            if role == "button":
-                score += 1
             if score >= 10:
-                explicit_matches.append((score, item))
-                continue
-
-            if search_box:
-                distance = self._horizontal_distance(search_box, box)
-                same_row = abs(int((search_box.get("y") or 0)) - y) <= 48
-                if same_row and distance <= 220:
-                    proximity_matches.append((distance + index, item))
+                explicit_matches.append((score - index, item))
 
         if explicit_matches:
             explicit_matches.sort(key=lambda pair: pair[0], reverse=True)
             return explicit_matches[0][1]
-        if proximity_matches:
-            proximity_matches.sort(key=lambda pair: pair[0])
-            return proximity_matches[0][1]
-
-        for item in refs:
-            role = str(item.get("role") or "").lower()
-            if role == "button" and item.get("visible") and item.get("enabled") and item.get("interactable"):
-                box = item.get("bounding_box") or {}
-                if int(box.get("y") or 9999) <= 180:
-                    return item
         return None
 
     def _find_first_video_ref(self, snapshot_data: dict[str, Any]) -> dict[str, Any] | None:
@@ -641,6 +701,37 @@ class MoviePlaySkill(BaseSkill):
     def _domain_error(self) -> dict[str, str] | None:
         return current_url_error(self._current_url())
 
+    async def _capture_thumbnail(self, state: "_MovieState", data: dict[str, Any], label: str) -> None:
+        page = browser_session.page
+        if page is None or page.is_closed():
+            state.screenshot_thumbnail = None
+            state.screenshot_unavailable_reason = "browser_page_closed"
+            data["screenshot_unavailable_reason"] = state.screenshot_unavailable_reason
+            return
+
+        try:
+            for quality in (60, 45, 35):
+                image_bytes = await page.screenshot(type="jpeg", quality=quality, full_page=False, timeout=3000)
+                encoded = base64.b64encode(image_bytes).decode("ascii")
+                thumbnail = f"data:image/jpeg;base64,{encoded}"
+                if len(thumbnail) <= 100 * 1024:
+                    state.screenshot_thumbnail = thumbnail
+                    state.screenshot_unavailable_reason = None
+                    data.setdefault("screenshot_capture_points", []).append(
+                        {"label": label, "quality": quality, "base64_size": len(thumbnail)}
+                    )
+                    data.pop("screenshot_unavailable_reason", None)
+                    return
+
+            state.screenshot_thumbnail = None
+            state.screenshot_unavailable_reason = "screenshot_exceeds_100kb"
+            data["screenshot_unavailable_reason"] = state.screenshot_unavailable_reason
+        except Exception as exc:
+            state.screenshot_thumbnail = None
+            state.screenshot_unavailable_reason = repr(exc)
+            data["screenshot_unavailable_reason"] = state.screenshot_unavailable_reason
+            print(f"[movie_play] screenshot_unavailable label={label} reason={exc!r}")
+
 
 class _MovieState:
     def __init__(self, ctx: SkillContext) -> None:
@@ -651,6 +742,8 @@ class _MovieState:
         self.checkpoint = "INIT"
         self.last_tool_name: str | None = None
         self.consecutive_failures = 0
+        self.screenshot_thumbnail: str | None = None
+        self.screenshot_unavailable_reason: str | None = None
 
     async def tool(self, tool_name: str, coro) -> ToolResult:
         self.tool_calls += 1
@@ -676,6 +769,8 @@ class _MovieState:
                 "estimated_total_steps": TOTAL_STEPS,
                 "percentage": int(step_index / TOTAL_STEPS * 100),
             },
+            screenshot_thumbnail=self.screenshot_thumbnail,
+            screenshot_unavailable_reason=self.screenshot_unavailable_reason,
         )
 
 
