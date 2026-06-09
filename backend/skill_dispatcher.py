@@ -3,6 +3,9 @@ from __future__ import annotations
 import re
 
 
+DEFAULT_MOVIE_KEYWORD = "热门电影预告片"
+
+
 def normalize_user_input(user_input: str) -> str:
     text = (user_input or "").strip().lower()
     text = re.sub(r"[\s\u3000]+", "", text)
@@ -49,7 +52,7 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
     elif _contains_movie_play_intent(cleaned):
         skill_name = "Movie_Play_Skill"
         params = {
-            "keyword": extract_movie_keyword(user_input) or "热门电影预告片",
+            "keyword": extract_movie_keyword(user_input) or DEFAULT_MOVIE_KEYWORD,
             "site": "bilibili",
             "max_result_index": 1,
         }
@@ -75,8 +78,86 @@ def extract_movie_keyword(user_input: str) -> str | None:
     text = (user_input or "").strip()
     quoted = re.search(r"[《「\"]([^《》「」\"]{1,40})[》」\"]", text)
     if quoted:
-        return f"{quoted.group(1).strip()} 预告片"
-    return None
+        return _normalize_movie_keyword(f"{quoted.group(1).strip()} 预告片")
+
+    candidate = _strip_movie_request_words(text)
+    keyword = _normalize_movie_keyword(candidate)
+    if not keyword or keyword == _normalize_movie_keyword(text):
+        return None
+    if _is_generic_movie_keyword(keyword):
+        return None
+    return keyword
+
+
+def _strip_movie_request_words(text: str) -> str:
+    candidate = re.sub(r"https?://[^\s，。！？；、]+", " ", text or "", flags=re.IGNORECASE)
+    candidate = candidate.strip(" \t\r\n。 ，,.！!？?：:；;、")
+
+    prefix_pattern = (
+        r"^(?:"
+        r"请|麻烦|帮我|给我|替我|我想|想|我要|"
+        r"打开|播放|搜索|搜一下|搜|查找|找一下|找|看一下|看看|看"
+        r")+"
+    )
+    candidate = re.sub(prefix_pattern, "", candidate, flags=re.IGNORECASE).strip()
+
+    suffix_patterns = (
+        r"(?:并播放|然后播放|播放一下|给我看看|给我看|看看|一下)$",
+        r"(?:相关视频|视频)$",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for pattern in suffix_patterns:
+            next_candidate = re.sub(pattern, "", candidate, flags=re.IGNORECASE).strip()
+            if next_candidate != candidate:
+                candidate = next_candidate
+                changed = True
+
+    candidate = re.sub(r"(?:在|去)?(?:b站|哔哩哔哩|bilibili)(?:上)?", " ", candidate, flags=re.IGNORECASE)
+    candidate = re.sub(r"(?:搜索|搜|查找|找|播放|打开|看)", " ", candidate, flags=re.IGNORECASE)
+    return candidate
+
+
+def _normalize_movie_keyword(keyword: str) -> str | None:
+    cleaned = (keyword or "").strip()
+    if not cleaned:
+        return None
+
+    cleaned = re.sub(r"[《》「」\"'“”‘’]", " ", cleaned)
+    cleaned = re.sub(r"[，,。！!？?：:；;、/|]+", " ", cleaned)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])预告片", r"\1 预告片", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])评测", r"\1 评测", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([\u4e00-\u9fffA-Za-z0-9])MV\b", r"\1 MV", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bmv\b", "MV", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?:^|\s)(?:相关)?视频(?:\s|$)", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = _space_known_media_entities(cleaned)
+    return cleaned or None
+
+
+def _space_known_media_entities(keyword: str) -> str:
+    known_prefixes = ("周杰伦",)
+    for prefix in known_prefixes:
+        if keyword.startswith(prefix) and len(keyword) > len(prefix) and keyword[len(prefix)] != " ":
+            return f"{prefix} {keyword[len(prefix):]}".strip()
+    return keyword
+
+
+def _is_generic_movie_keyword(keyword: str) -> bool:
+    compact = re.sub(r"\s+", "", keyword).lower()
+    return compact in {
+        "电影",
+        "视频",
+        "相关视频",
+        "预告片",
+        "mv",
+        "评测",
+        "热门电影",
+        "热门电影预告片",
+        "一部热门电影",
+        "一部热门电影预告片",
+    }
 
 
 def _contains_meeting_intent(cleaned: str) -> bool:
@@ -84,6 +165,6 @@ def _contains_meeting_intent(cleaned: str) -> bool:
 
 
 def _contains_movie_play_intent(cleaned: str) -> bool:
-    content_hit = any(token in cleaned for token in ("电影", "预告片", "视频", "b站视频", "相关视频", "哔哩哔哩视频"))
+    content_hit = any(token in cleaned for token in ("电影", "预告片", "视频", "b站视频", "相关视频", "哔哩哔哩视频", "mv", "评测"))
     action_hit = any(token in cleaned for token in ("搜索", "播放", "找", "打开", "看"))
     return content_hit and action_hit
