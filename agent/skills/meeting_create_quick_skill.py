@@ -14,12 +14,14 @@ from skills.meeting_common import (
     detect_login_required,
     detect_permission_required,
     detect_pre_meeting_settings,
+    detect_url_scheme_protocol_dialog,
     ensure_tencent_meeting_ready,
+    latest_snapshot_window_handle,
     select_interactable_ref_by_keywords,
     snapshot_tencent_meeting,
 )
 from tools.desktop.desktop_tools import desktop_click_ref
-from tools.desktop.desktop_url_scheme import build_safe_meeting_url, is_meeting_url_scheme_available, launch_meeting_url_scheme
+from tools.desktop.desktop_url_scheme import build_registered_meeting_url, launch_meeting_url_scheme
 from tools.desktop.desktop_verify import verify_meeting_entered
 from tools.tool_result import ToolResult
 
@@ -49,7 +51,8 @@ class MeetingCreateQuickSkill(BaseSkill):
         await state.step(2, "识别腾讯会议窗口", "done" if snapshot.status == "success" else "failed", snapshot.message, snapshot)
         if await self._fail_if_needed(ctx, snapshot, meeting_data, 2):
             return
-        blocker = detect_login_required(snapshot.data) or detect_permission_required(snapshot.data)
+        handle = latest_snapshot_window_handle(snapshot, handle)
+        blocker = detect_url_scheme_protocol_dialog(snapshot.data) or detect_login_required(snapshot.data) or detect_permission_required(snapshot.data)
         if blocker:
             await self._need_human(ctx, snapshot, blocker["code"], blocker["detail"], "AFTER_LOGIN_CHECK", meeting_data, 2, blocker)
             return
@@ -61,20 +64,81 @@ class MeetingCreateQuickSkill(BaseSkill):
             preferred_control_types={"Button", "ListItem", "Pane"},
         )
         if not create_ref:
-            if detect_cef_like_surface(snapshot.data) and is_meeting_url_scheme_available():
-                launched = await state.tool(launch_meeting_url_scheme(build_safe_meeting_url("quick")))
+            if detect_cef_like_surface(snapshot.data):
+                url, probe = build_registered_meeting_url("quick")
+                if not url:
+                    error = {
+                        "code": "URL_SCHEME_NOT_REGISTERED",
+                        "internal_code": "URL_SCHEME_NOT_REGISTERED",
+                        "detail": "HKCR\\wemeet 和 HKCR\\wemeetapp 均未发现可用 open command，已跳过 os.startfile",
+                        "suggestion": "请在电脑端手动点击快速会议/创建会议后继续",
+                    }
+                    meeting_data["url_scheme"] = probe
+                    await self._need_human(
+                        ctx,
+                        snapshot,
+                        "CEF_LIKE_SURFACE_DETECTED",
+                        "已打开腾讯会议，但内部按钮未暴露给 UIA/Win32，无法自动点击“快速会议”。请在电脑端手动点击“快速会议”后继续。",
+                        "AFTER_CLICK_QUICK_MEETING",
+                        meeting_data,
+                        3,
+                        error,
+                    )
+                    return
+                try:
+                    launched = await state.tool(asyncio.wait_for(launch_meeting_url_scheme(url), timeout=3))
+                except asyncio.TimeoutError:
+                    launched = ToolResult(
+                        "failed",
+                        "Tencent Meeting URL Scheme 启动超时",
+                        data={"url_scheme": {"attempted": True, "verified": False, "error_code": "URL_SCHEME_TIMEOUT"}},
+                        error={
+                            "code": "URL_SCHEME_TIMEOUT",
+                            "internal_code": "URL_SCHEME_LAUNCH_TIMEOUT",
+                            "detail": "URL Scheme 启动调用超过 3 秒",
+                            "suggestion": "请进入 human_confirmation_required，由用户在电脑端处理",
+                        },
+                    )
                 await state.step(3, "URL Scheme 降级", "done" if launched.status == "success" else "failed", launched.message)
                 await asyncio.sleep(2)
-                after_scheme = await state.tool(snapshot_tencent_meeting(handle, include_screenshot=True))
+                try:
+                    after_scheme = await state.tool(asyncio.wait_for(snapshot_tencent_meeting(handle, include_screenshot=True), timeout=6))
+                except asyncio.TimeoutError:
+                    after_scheme = ToolResult(
+                        "failed",
+                        "URL Scheme 后重新识别腾讯会议窗口超时",
+                        data={"desktop": {"window_handle": handle}},
+                        error={
+                            "code": "TIMEOUT",
+                            "internal_code": "POST_URL_SCHEME_SNAPSHOT_TIMEOUT",
+                            "detail": "URL Scheme 后 desktop_snapshot 超过 6 秒",
+                            "suggestion": "请进入 human_confirmation_required，由用户在电脑端处理",
+                        },
+                    )
+                handle = latest_snapshot_window_handle(after_scheme, handle)
                 launched = self._with_url_scheme_verification(launched, snapshot, after_scheme)
                 meeting_data["url_scheme"] = launched.data.get("url_scheme")
                 if launched.status != "success" or not launched.data.get("url_scheme", {}).get("verified"):
-                    await self._need_human(ctx, snapshot, "URL_SCHEME_FAILED", launched.message, "SNAPSHOT_MAIN_WINDOW", meeting_data, 3, launched.error)
+                    blocker = detect_url_scheme_protocol_dialog(after_scheme.data)
+                    if blocker:
+                        await self._need_human(ctx, after_scheme, blocker["code"], blocker["detail"], "SNAPSHOT_MAIN_WINDOW", meeting_data, 3, blocker)
+                        return
+                    await self._need_human(
+                        ctx,
+                        after_scheme,
+                        launched.error.get("code", "URL_SCHEME_NOT_EFFECTIVE") if launched.error else "URL_SCHEME_NOT_EFFECTIVE",
+                        "已打开腾讯会议，但 URL Scheme 未能进入快速会议流程。请在电脑端点击“快速会议”后继续。",
+                        "AFTER_CLICK_QUICK_MEETING",
+                        meeting_data,
+                        3,
+                        launched.error,
+                    )
                     return
                 snapshot = after_scheme
             else:
                 reason = "CEF_LIKE_SURFACE_DETECTED" if detect_cef_like_surface(snapshot.data) else "CREATE_ENTRY_NOT_FOUND"
-                await self._need_human(ctx, snapshot, reason, "未找到快速会议/创建会议入口，请在电脑端处理后继续", "AFTER_CLICK_CREATE_MEETING", meeting_data, 3)
+                message = "已打开腾讯会议，但内部按钮未暴露给 UIA/Win32，无法自动点击“快速会议”。请在电脑端手动点击“快速会议”后继续。" if reason == "CEF_LIKE_SURFACE_DETECTED" else "未找到快速会议/创建会议入口，请在电脑端点击“快速会议”后继续"
+                await self._need_human(ctx, snapshot, reason, message, "AFTER_CLICK_QUICK_MEETING", meeting_data, 3)
                 return
         else:
             await state.step(3, "识别快速会议入口", "done", f"已选择创建入口 ref={create_ref['ref']}")
@@ -90,6 +154,7 @@ class MeetingCreateQuickSkill(BaseSkill):
         await state.step(5, "检查会前设置页", "running", "正在检查会前音视频设置页", snapshot)
         if await self._fail_if_needed(ctx, snapshot, meeting_data, 5):
             return
+        handle = latest_snapshot_window_handle(snapshot, handle)
         if detect_pre_meeting_settings(snapshot.data):
             final_join = select_interactable_ref_by_keywords(snapshot.data, FINAL_JOIN_KEYWORDS, preferred_control_types={"Button", "ListItem", "Pane"})
             if not final_join:
@@ -147,12 +212,16 @@ class MeetingCreateQuickSkill(BaseSkill):
         if response.get("selected_option") == "cancel":
             await ctx.reporter.send_task_complete("cancelled", "用户已取消创建腾讯会议", self._observation(ctx, snapshot, meeting_data, {"code": "USER_CANCELLED", "detail": "用户取消任务", "suggestion": "如需继续请重新发起任务"}), total_steps=step)
             return
+        state = getattr(ctx, "_create_state", None)
+        if state is not None:
+            state.resume_continue_count += 1
         await self._resume_after_human(ctx, snapshot, meeting_data, step)
 
     async def _resume_after_human(self, ctx: SkillContext, snapshot: ToolResult, meeting_data: dict[str, Any], step: int) -> None:
         desktop = snapshot.data.get("desktop") or {}
         handle = desktop.get("window_handle")
-        resumed = snapshot_tencent_meeting(handle, include_screenshot=True)
+        resumed = await snapshot_tencent_meeting(handle, include_screenshot=True)
+        handle = latest_snapshot_window_handle(resumed, handle)
         verify = await verify_meeting_entered(window_handle=handle, timeout_ms=5000)
         state_name = verify.data.get("meeting_state") or "UNKNOWN"
         meeting_data["current_state"] = "MEETING_CREATED" if state_name == "JOINED" else ("CREATE_UNKNOWN" if state_name == "UNKNOWN" else state_name)
@@ -165,10 +234,21 @@ class MeetingCreateQuickSkill(BaseSkill):
         if state_name == "PRE_MEETING_SETTING":
             await ctx.reporter.send_task_complete("success", "用户处理后已进入会前设置页，需要用户继续确认音视频设置", self._observation(ctx, verify, meeting_data, None), total_steps=step)
             return
+        state = getattr(ctx, "_create_state", None)
+        retry_count = getattr(state, "resume_continue_count", 1)
+        if retry_count < 2:
+            error = {
+                "code": "CREATE_NOT_VERIFIED",
+                "internal_code": "UNKNOWN_MEETING_STATE",
+                "detail": "human_response continue 后重新 snapshot 仍未确认会议创建成功",
+                "suggestion": "请在电脑端确认是否已进入会议页后再次点击继续，或取消任务",
+            }
+            await self._need_human(ctx, resumed, "CREATE_NOT_VERIFIED", "继续执行后仍未能确认腾讯会议创建成功", "SNAPSHOT_MAIN_WINDOW", meeting_data, step, error)
+            return
         error = {
-            "code": "CREATE_NOT_VERIFIED",
-            "internal_code": "UNKNOWN_MEETING_STATE",
-            "detail": "human_response continue 后重新 snapshot 仍未确认会议创建成功",
+            "code": "RESUME_FAILED",
+            "internal_code": "CREATE_NOT_VERIFIED",
+            "detail": "连续 2 次 continue 后重新 snapshot 仍未确认会议创建成功",
             "suggestion": "请重新发起任务或在电脑端手动完成创建",
         }
         await ctx.reporter.send_task_complete("failed", "继续执行后仍未能确认腾讯会议创建成功", self._observation(ctx, resumed, meeting_data, error), total_steps=step)
@@ -225,6 +305,8 @@ class _CreateState:
     def __init__(self, ctx: SkillContext, total_steps: int) -> None:
         self.ctx = ctx
         self.total_steps = total_steps
+        self.resume_continue_count = 0
+        setattr(ctx, "_create_state", self)
 
     async def step(self, index: int, name: str, status: str, message: str, snapshot: ToolResult | None = None) -> None:
         await self.ctx.reporter.send_step_update(

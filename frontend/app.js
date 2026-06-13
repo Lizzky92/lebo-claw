@@ -8,6 +8,23 @@ const agentStatus = document.getElementById('agentStatus');
 
 let mobileSocket = null;
 let agentOnline = false;
+let agentBusy = false;
+
+function userVisibleText(value) {
+  if (value === undefined || value === null) {
+    return '';
+  }
+  return String(value).replace(/<meeting_code(?::\d+ digits)?>/g, '会议码已脱敏');
+}
+
+function userVisibleJson(value) {
+  return userVisibleText(JSON.stringify(value, null, 2));
+}
+
+function updateSendButton() {
+  sendButton.disabled = !agentOnline || agentBusy;
+  sendButton.title = agentBusy ? '当前任务正在执行或等待人工确认，请先点击继续执行或取消任务。' : '';
+}
 
 function formatEventTime(timestamp) {
   if (!timestamp) {
@@ -34,7 +51,7 @@ function appendTimeline(message, kind = 'info', details = {}) {
   if (details.status) {
     parts.push(`status=${details.status}`);
   }
-  parts.push(message);
+  parts.push(userVisibleText(message));
   text.textContent = parts.join(' ');
   content.appendChild(text);
 
@@ -81,7 +98,7 @@ function appendTimeline(message, kind = 'info', details = {}) {
     }
 
     const pre = document.createElement('pre');
-    pre.textContent = JSON.stringify(details.observation, null, 2);
+    pre.textContent = userVisibleJson(details.observation);
     content.appendChild(pre);
   }
 
@@ -91,24 +108,51 @@ function appendTimeline(message, kind = 'info', details = {}) {
 }
 
 function buildHumanConfirmationCard(message) {
+  const isManualCompletion = message.type === 'manual_completion_required';
   const card = document.createElement('div');
   card.className = 'human-card';
 
   const title = document.createElement('strong');
-  title.textContent = message.message || '任务需要人工确认';
+  title.textContent = isManualCompletion ? '需要你手动完成' : '等待你在电脑端处理';
   card.appendChild(title);
 
+  const error = message.observation?.error || message.pause_context?.last_error || null;
+  const body = document.createElement('div');
+  body.className = 'human-body';
+  const reasonText = userVisibleText(message.message || error?.detail || '任务需要人工确认');
+  const suggestionText = userVisibleText(error?.suggestion || (isManualCompletion ? '请在电脑端手动完成后点击“我已手动完成，验证结果”，或取消任务。' : '请在电脑端处理后点击“我已处理，继续执行”，或取消任务。'));
+  body.textContent = isManualCompletion
+    ? `${reasonText} 这不是继续自动点击的暂停点：当前界面超出 Phase 6 可控 Skill 边界，Agent 只会验证你手动完成后的结果。${suggestionText}`
+    : `${reasonText} 任务仍在等待人工确认，不是失败，也不是卡住。${suggestionText}`;
+  card.appendChild(body);
+
+  const summary = document.createElement('div');
+  summary.className = 'human-summary';
+  summary.textContent = [
+    `当前状态=${isManualCompletion ? '等待手动完成' : '等待人工确认'}`,
+    `reason=${typeof message.reason === 'string' ? message.reason : JSON.stringify(message.reason || '')}`,
+    `resume_point=${typeof message.resume_point === 'string' ? message.resume_point : JSON.stringify(message.resume_point || '')}`,
+    message.timeout_ms ? `timeout=${Math.round(message.timeout_ms / 1000)}秒` : null,
+    `error.code=${error?.code || '-'}`,
+  ].filter(Boolean).join(' / ');
+  card.appendChild(summary);
+
+  const actionHint = document.createElement('div');
+  actionHint.className = 'human-action-hint';
+  actionHint.textContent = isManualCompletion
+    ? '建议动作：请在电脑端手动完成入会，然后回到手机端点击验证结果。'
+    : '建议动作：请先在电脑端完成提示中的操作，然后回到手机端继续执行。';
+  card.appendChild(actionHint);
+
   const context = document.createElement('pre');
-  context.textContent = JSON.stringify(
+  context.textContent = userVisibleJson(
     {
       reason: message.reason,
       resume_point: message.resume_point,
       previous_safe_checkpoint: message.previous_safe_checkpoint,
       pause_context: message.pause_context || null,
-      error: message.observation?.error || null,
+      error,
     },
-    null,
-    2,
   );
   card.appendChild(context);
 
@@ -126,28 +170,58 @@ function buildHumanConfirmationCard(message) {
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = option.label || option.id;
-    button.addEventListener('click', () => sendHumanResponse(message.task_id, option.id));
+    button.addEventListener('click', () => sendHumanResponse(message.task_id, option.id, card));
     actions.appendChild(button);
   });
   card.appendChild(actions);
   return card;
 }
 
-async function sendHumanResponse(taskId, selectedOption) {
+async function sendHumanResponse(taskId, selectedOption, card) {
   try {
+    if (card?.dataset.submitted === 'true') {
+      return;
+    }
+    if (card) {
+      card.dataset.submitted = 'true';
+    }
+    if (card) {
+      card.querySelectorAll('button').forEach((button) => {
+        button.disabled = true;
+      });
+    }
     const response = await fetch('/api/human_response', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         task_id: taskId,
         selected_option: selectedOption,
+        resume_policy: selectedOption === 'continue' ? 'from_resume_point' : 'cancel',
         user_note: selectedOption === 'continue' ? '已在电脑端处理' : '用户取消任务',
       }),
     });
     const body = await response.json();
-    statusBox.textContent = body.message || '人工确认已发送';
+    statusBox.textContent = userVisibleText(body.message || '人工确认已发送');
     appendTimeline(statusBox.textContent, response.ok ? 'success' : 'failed');
+    if (response.ok) {
+      agentBusy = true;
+      updateSendButton();
+      if (selectedOption === 'cancel' && card) {
+        card.remove();
+      }
+    } else if (card) {
+      card.dataset.submitted = 'false';
+      card.querySelectorAll('button').forEach((button) => {
+        button.disabled = false;
+      });
+    }
   } catch (error) {
+    if (card) {
+      card.dataset.submitted = 'false';
+      card.querySelectorAll('button').forEach((button) => {
+        button.disabled = false;
+      });
+    }
     statusBox.textContent = '人工确认发送失败';
     appendTimeline(statusBox.textContent, 'failed');
   }
@@ -174,7 +248,7 @@ function buildBrowserSummary(observation) {
       return;
     }
     const row = document.createElement('div');
-    row.textContent = `${label}: ${value}`;
+    row.textContent = `${label}: ${userVisibleText(value)}`;
     summary.appendChild(row);
   });
 
@@ -235,7 +309,7 @@ function buildDesktopSummary(observation) {
 
   if (Array.isArray(desktop.meeting_candidates) && desktop.meeting_candidates.length > 0) {
     const title = document.createElement('strong');
-    title.textContent = '腾讯会议候选控件（Phase 5 仅观察）';
+    title.textContent = '腾讯会议候选控件（Probe 仅观察）';
     summary.appendChild(title);
 
     const candidates = document.createElement('ol');
@@ -271,7 +345,7 @@ function buildMeetingSummary(observation) {
     ['current_state', meeting.current_state],
     ['entered_meeting', meeting.entered_meeting],
     ['need_user_action', meeting.need_user_action],
-    ['meeting_code', meeting.meeting_code_masked],
+    ['meeting_code', meeting.meeting_code_masked ? '会议码已脱敏' : null],
     ['warning', meeting.warning],
   ];
 
@@ -280,7 +354,7 @@ function buildMeetingSummary(observation) {
       return;
     }
     const row = document.createElement('div');
-    row.textContent = `${label}: ${value}`;
+    row.textContent = `${label}: ${userVisibleText(value)}`;
     summary.appendChild(row);
   });
 
@@ -295,11 +369,18 @@ function buildMeetingSummary(observation) {
 }
 
 function setAgentStatus(status, agentId) {
-  agentOnline = status === 'online';
+  agentOnline = ['online', 'executing', 'waiting_human_confirmation'].includes(status);
+  agentBusy = ['executing', 'waiting_human_confirmation'].includes(status);
   agentDot.className = `status-dot ${agentOnline ? 'online' : 'offline'}`;
-  agentStatus.textContent = agentOnline
-    ? `Windows Agent 已连接${agentId ? `：${agentId}` : ''}`
-    : 'Windows Agent 未连接';
+  const suffix = agentId ? `：${agentId}` : '';
+  if (!agentOnline) {
+    agentStatus.textContent = 'Windows Agent 未连接';
+  } else if (agentBusy) {
+    agentStatus.textContent = `Windows Agent 忙碌中${suffix}`;
+  } else {
+    agentStatus.textContent = `Windows Agent 已连接${suffix}`;
+  }
+  updateSendButton();
 }
 
 function connectMobileSocket() {
@@ -325,7 +406,9 @@ function connectMobileSocket() {
     }
 
     if (message.type === 'step_update') {
-      statusBox.textContent = `正在执行：${message.message}`;
+      agentBusy = true;
+      updateSendButton();
+      statusBox.textContent = userVisibleText(`正在执行：${message.message}`);
       appendTimeline(message.message, 'info', {
         skill_name: message.skill_name,
         status: message.status,
@@ -335,6 +418,8 @@ function connectMobileSocket() {
     }
 
     if (message.type === 'task_complete') {
+      agentBusy = false;
+      updateSendButton();
       const observation = message.final_observation || {};
       const data = observation.data || {};
       const errorCode = observation.error?.code;
@@ -376,6 +461,8 @@ function connectMobileSocket() {
     }
 
     if (message.type === 'circuit_breaker') {
+      agentBusy = true;
+      updateSendButton();
       statusBox.textContent = '任务已触发熔断，等待人工确认';
       appendTimeline(message.reason || '任务已触发熔断', 'warning', {
         humanConfirmation: {
@@ -391,11 +478,13 @@ function connectMobileSocket() {
       return;
     }
 
-    if (message.type === 'human_confirmation_required') {
-      statusBox.textContent = message.message || '任务等待人工确认';
+    if (message.type === 'human_confirmation_required' || message.type === 'manual_completion_required') {
+      agentBusy = true;
+      updateSendButton();
+      statusBox.textContent = userVisibleText(message.message || (message.type === 'manual_completion_required' ? '任务等待你手动完成' : '任务等待人工确认'));
       appendTimeline(statusBox.textContent, 'warning', {
         skill_name: message.skill_name,
-        status: 'waiting_human_confirmation',
+        status: message.type === 'manual_completion_required' ? 'waiting_manual_completion' : 'waiting_human_confirmation',
         timestamp: message.timestamp,
         humanConfirmation: message,
         observation: message.observation,
@@ -423,6 +512,13 @@ taskForm.addEventListener('submit', async (event) => {
     statusBox.textContent = '请输入任务指令';
     return;
   }
+  if (agentBusy) {
+    statusBox.textContent = '当前任务正在执行或等待人工确认，请先点击继续执行或取消任务。';
+    appendTimeline('当前任务正在等待人工确认，请先继续或取消。', 'warning', {
+      errorCode: 'AGENT_BUSY',
+    });
+    return;
+  }
 
   sendButton.disabled = true;
   statusBox.textContent = '正在创建任务';
@@ -438,15 +534,27 @@ taskForm.addEventListener('submit', async (event) => {
 
     const body = await response.json();
     if (!response.ok) {
-      const message = body.detail?.message || body.message || '任务创建失败';
-      statusBox.textContent =
-        response.status === 503 ? 'Windows Agent 未连接，请先启动 Agent' : message;
-      appendTimeline(statusBox.textContent, 'warning');
+      const message = body.error?.code === 'AGENT_BUSY'
+        ? '当前任务正在等待人工确认，请先继续或取消。'
+        : body.error?.detail ||
+          body.error?.suggestion ||
+          body.detail?.message ||
+          body.message ||
+          '任务创建失败';
+      statusBox.textContent = userVisibleText(
+        response.status === 503 ? 'Windows Agent 未连接，请先启动 Agent' : message,
+      );
+      appendTimeline(statusBox.textContent, 'warning', {
+        errorCode: body.error?.code,
+        status: body.current_state,
+      });
       return;
     }
 
+    agentBusy = true;
+    updateSendButton();
     statusBox.textContent = '任务已创建，等待 Windows Agent 执行';
-    appendTimeline(body.message || '任务已创建，已下发给 Windows Agent', 'success');
+    appendTimeline(userVisibleText(body.message || '任务已创建，已下发给 Windows Agent'), 'success');
     if (body.skill_name) {
       appendTimeline(`后端已选择 ${body.skill_name}`, 'info', {
         skill_name: body.skill_name,
@@ -458,7 +566,7 @@ taskForm.addEventListener('submit', async (event) => {
     statusBox.textContent = '无法连接后端，请确认服务已启动';
     appendTimeline(statusBox.textContent, 'failed');
   } finally {
-    sendButton.disabled = false;
+    updateSendButton();
   }
 });
 

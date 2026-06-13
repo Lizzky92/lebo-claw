@@ -178,7 +178,7 @@ class DesktopSession:
         timeout_ms = min(max(timeout_ms, 500), 30000)
         deadline = time.perf_counter() + timeout_ms / 1000
         while time.perf_counter() < deadline:
-            result = self.list_windows()
+            result = await asyncio.to_thread(self.list_windows)
             if result.status == "success":
                 for window in result.data.get("windows") or []:
                     if title_contains in (window.get("title") or ""):

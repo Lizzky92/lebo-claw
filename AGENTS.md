@@ -1,8 +1,18 @@
 # AGENTS.md — LEBO CLAW / 龙虾脑 Windows Agent 架构与执行规范
 
-版本：V1.2.2 Codex 歧义消除版  
-最后更新：2026-06-08  
+版本：V1.2.3 能力演进边界版
+最后更新：2026-06-13
 对应产品：LEBO CLAW / 龙虾脑跨屏助手
+
+### V1.2.3 补充说明
+
+本次补充不改变 V1.2.2 的执行边界，只明确“自主决策”能力的阶段归属，避免 Codex 在 Phase 6 过早引入开放式 Planner 或多模态点击逻辑：
+
+```text
+1. Phase 6 只做可控 Skill 闭环，不引入自主决策
+2. Phase 7 才引入云端半自主 Planner
+3. Phase 8 / V3 才引入多模态自主 Computer Agent
+```
 
 ### V1.2.2 补充说明
 
@@ -343,7 +353,114 @@ MVP 阶段云端可以使用 LLM 辅助理解用户意图和选择 Skill，但�
 4. LLM 在 Agent 连续失败后无限重试。
 ```
 
-### 3.6 云端 Resume 指令（V1.2.1 补充）
+### 3.6 能力演进边界：Phase 6 / Phase 7 / Phase 8（V1.2.3 补充）
+
+LEBO CLAW 的自主能力必须分阶段演进。Phase 6 当前目标是稳定交付 MVP，不引入开放式自主决策；Phase 7 才引入云端半自主 Planner；Phase 8 / V3 才引入多模态自主 Computer Agent。
+
+#### A. Phase 6：确定性 Skill 闭环
+
+Phase 6 的目标是“能跑通、能录屏、能解释、不会失控”。本阶段必须坚持确定性 Skill 状态机，不引入本地 LLM，不引入开放式 Planner，不允许 Windows Agent 自行规划任务。
+
+Phase 6 允许：
+
+```text
+1. 云端根据用户输入选择固定 Skill。
+2. Skill 按预设状态机执行 Join / Create / Movie 等固定场景。
+3. UIA / Win32 可见时，优先通过 snapshot 返回的 ref 执行点击和输入。
+4. UIA / Win32 不可见时，按白名单和安全规则尝试受控降级。
+5. URL Scheme 无效、登录、权限、CEF-like surface 等场景进入 human_confirmation_required。
+6. 用户 continue/cancel 后，Agent 按 resume_point 或 previous_safe_checkpoint 恢复或取消。
+7. 每个关键步骤回传 step_update、截图、结构化 error 和建议。
+```
+
+Phase 6 禁止：
+
+```text
+1. 禁止在 Agent 或 Skill 内部引入 LLM 自主决策。
+2. 禁止 Skill 问 LLM “下一步做什么”。
+3. 禁止让 LLM 生成任意坐标点击。
+4. 禁止用截图理解、OCR、图像模板匹配作为主流程定位方式。
+5. 禁止 CEF-like surface 不可识别时假装成功。
+6. 禁止连续失败后自动无限重试。
+7. 禁止绕过白名单、登录、权限和敏感输入限制。
+```
+
+Phase 6 验收重点：
+
+```text
+1. Join / Create / Movie 能正确分发。
+2. meeting_code 等真实参数只在日志展示层脱敏，不污染实际 skill_call params。
+3. UIA / Win32 不可见时能给出明确 reason、message、resume_point。
+4. human_confirmation continue/cancel 闭环。
+5. Agent 不因等待人工确认而错误释放任务或出现 idle stale task。
+6. 失败时不假成功，手机端能看到最后一次 observation 和建议。
+```
+
+#### B. Phase 7：云端半自主 Planner
+
+Phase 7 可以引入云端 Planner，但 Planner 只负责基于 Observation 做受控规划，不直接绕过安全边界操作电脑。Windows Agent 仍是轻量执行器，Skill 仍是确定性状态机。
+
+Phase 7 Planner 可以做：
+
+```text
+1. 理解多轮上下文和用户修正指令。
+2. 根据 task state、observation、error.code 判断下一步。
+3. 在预设策略内选择重试、换 Skill、下发 tool_call、请求人工确认或失败。
+4. 根据结构化 Observation 生成面向用户的状态解释。
+5. 将“继续 Join / 切换 Create / 取消当前任务”等多轮意图映射为明确调度动作。
+```
+
+Phase 7 Planner 禁止：
+
+```text
+1. 禁止直接生成任意坐标点击。
+2. 禁止绕过白名单网站、白名单应用和安全策略。
+3. 禁止自动输入密码、验证码、支付信息或敏感身份信息。
+4. 禁止将 Windows Agent 升级为本地开放式 ReAct Agent。
+5. 禁止在连续失败、熔断或安全错误后继续自动尝试。
+```
+
+Phase 7 的典型决策示例：
+
+```text
+Observation:
+  current_page=unknown
+  cef_like_surface_detected=true
+  candidate_count=0
+  url_scheme_effective=false
+
+Planner 决策:
+  不继续自动点击
+  进入 human_confirmation_required
+  要求用户在电脑端处理后点击继续
+```
+
+#### C. Phase 8 / V3：多模态自主 Computer Agent
+
+Phase 8 / V3 才允许引入截图理解、视觉定位、候选动作生成和动作验证，用于向通用电脑 Agent 演进。
+
+V3 必须满足：
+
+```text
+1. 每一步动作前必须有 Observation。
+2. 每一步动作后必须验证结果。
+3. 高风险动作必须人工确认。
+4. 不允许连续盲点或连续未验证点击。
+5. 用户必须能随时中断任务。
+6. 所有动作、原因、输入、结果都必须记录日志。
+7. 多模态 Planner 必须融合截图、控件树、窗口状态和安全策略，而不是只看截图。
+```
+
+V3 仍然禁止：
+
+```text
+1. 自动输入密码、验证码、支付信息。
+2. 自动执行删除文件、修改系统设置、支付、发送敏感消息等高风险动作。
+3. 绕过白名单和人工确认。
+4. 无 Observation 的盲目操作。
+```
+
+### 3.7 云端 Resume 指令（V1.2.1 补充）
 
 当 Agent 因 `human_confirmation_required` 暂停 Skill 后，云端收到用户点击“继续执行”时，应优先下发 `human_response`，由 Agent 按本地 `resume_point` 恢复。
 
@@ -1889,18 +2006,34 @@ http://localhost:18790/debug/screenshot
 ```text
 1. Meeting_Join_Skill
 2. Meeting_Create_Quick_Skill
-3. 登录 / 弹窗人工确认
-4. 失败原因回传
+3. meeting_code 真实参数校验与日志脱敏
+4. URL Scheme fail-fast
+5. 登录 / 弹窗 / CEF-like surface 人工确认
+6. human_confirmation continue/cancel 闭环
+7. 失败原因、resume_point、截图回传
 ```
 
-### Phase 7：运营看板
+### Phase 7：半自主 Planner
 
 ```text
-1. 任务列表
-2. Agent 在线状态
-3. 成功率
-4. 失败原因 TOP5
-5. 平均耗时
+1. 云端 Planner 层
+2. 多轮上下文理解
+3. 基于 Observation 选择下一步
+4. 失败策略选择
+5. 用户修正指令处理
+6. 任务状态解释
+7. 运营看板：任务列表、Agent 在线状态、成功率、失败原因 TOP5、平均耗时
+```
+
+### Phase 8 / V3：多模态自主 Computer Agent
+
+```text
+1. 截图理解
+2. 控件树与视觉信息融合
+3. 候选动作生成
+4. 动作后验证
+5. 高风险动作人工确认
+6. 跨应用任务编排
 ```
 
 ---
@@ -1984,10 +2117,11 @@ http://localhost:18790/debug/screenshot
 ### V1.3
 
 ```text
-1. OCR 兜底
-2. 视觉模型辅助截图理解
+1. Phase 6 Meeting Skill 稳定性增强
+2. human_confirmation resume_point 细化
 3. 腾讯会议控件适配增强
 4. 自动复制会议信息
+5. 运营看板基础指标
 ```
 
 ### V2.0
@@ -1996,16 +2130,20 @@ http://localhost:18790/debug/screenshot
 1. Agent 标准化为 MCP Server
 2. 云端支持多 Agent 管理
 3. Skill 插件化
-4. 企业级审计
+4. 云端半自主 Planner
+5. 多轮上下文与失败策略编排
+6. 企业级审计
 ```
 
 ### V3.0
 
 ```text
-1. 通用电脑自动化
-2. 多模态实时观察
-3. 云端复杂任务规划
-4. 多应用协同执行
+1. 多模态自主 Computer Agent
+2. 通用电脑自动化
+3. 多模态实时观察
+4. 云端复杂任务规划
+5. 动作验证与高风险人工确认
+6. 多应用协同执行
 ```
 
 ---

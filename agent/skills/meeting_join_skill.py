@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from skills.base import BaseSkill
@@ -10,12 +11,16 @@ from skills.meeting_common import (
     JOIN_ENTRY_KEYWORDS,
     MEETING_CODE_INPUT_KEYWORDS,
     build_human_confirmation_required,
+    build_manual_completion_required,
     build_warning,
+    detect_abnormal_meeting_snapshot,
     detect_cef_like_surface,
     detect_login_required,
     detect_permission_required,
     detect_pre_meeting_settings,
+    detect_url_scheme_protocol_dialog,
     ensure_tencent_meeting_ready,
+    latest_snapshot_window_handle,
     mask_meeting_code,
     sanitize_display_name,
     select_display_name_input_ref,
@@ -25,13 +30,14 @@ from skills.meeting_common import (
     validate_meeting_code,
 )
 from tools.desktop.desktop_tools import desktop_click_ref, desktop_type_ref
-from tools.desktop.desktop_url_scheme import build_safe_meeting_url, is_meeting_url_scheme_available, launch_meeting_url_scheme
+from tools.desktop.desktop_url_scheme import build_registered_meeting_url, launch_meeting_url_scheme
 from tools.desktop.desktop_verify import verify_meeting_entered
 from tools.tool_result import ToolResult
 
 
 TOTAL_STEPS = 12
 MAX_TOOL_CALLS = 15
+MASKED_MEETING_CODE_RE = re.compile(r"^<meeting_code:\d+ digits>$")
 
 
 class MeetingJoinSkill(BaseSkill):
@@ -40,7 +46,7 @@ class MeetingJoinSkill(BaseSkill):
     async def run(self, ctx: SkillContext) -> None:
         state = _MeetingSkillState(ctx, TOTAL_STEPS)
         raw_code = ctx.params.get("meeting_code")
-        meeting_code = "".join(ch for ch in str(raw_code or "") if ch.isdigit())
+        meeting_code = str(raw_code or "").strip()
         valid, warning = validate_meeting_code(meeting_code)
         warning = ctx.params.get("warning") or warning
         display_name = sanitize_display_name(ctx.params.get("display_name"))
@@ -68,10 +74,22 @@ class MeetingJoinSkill(BaseSkill):
                 1,
             )
             return
+        if MASKED_MEETING_CODE_RE.fullmatch(meeting_code):
+            await self._complete_error(
+                ctx,
+                state,
+                "会议码参数已被脱敏占位符污染，无法执行自动入会。请重新发起任务并传入真实数字会议码。",
+                "INVALID_MEETING_CODE_SANITIZED_PARAM",
+                "meeting_code param contains a sanitized placeholder instead of real digits",
+                "请检查日志脱敏链路，确保只在展示层脱敏，不要污染 skill_call params",
+                meeting_data,
+                1,
+            )
+            return
         if not valid:
             await self._complete_error(ctx, state, "会议码格式无效，请重新输入 4-15 位数字会议码", "INVALID_MEETING_CODE", "Meeting code must be 4-15 digits", "请用户重新输入会议码", meeting_data, 1)
             return
-        await state.step(1, "解析会议码", "done", f"会议码已校验：{masked_code}")
+        await state.step(1, "解析会议码", "done", "会议码已校验")
 
         ready = await state.tool("ensure_tencent_meeting_ready", ensure_tencent_meeting_ready())
         await state.step(2, "查找腾讯会议", "done" if ready.status == "success" else "failed", ready.message)
@@ -79,11 +97,31 @@ class MeetingJoinSkill(BaseSkill):
             return
         handle = ready.data.get("window_handle")
 
+        await state.step(3, "识别腾讯会议窗口", "running", "正在等待腾讯会议界面稳定并获取截图")
         snapshot = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
         await state.step(3, "识别腾讯会议窗口", "done" if snapshot.status == "success" else "failed", snapshot.message, snapshot=snapshot)
         if await self._fail_if_needed(ctx, state, snapshot, meeting_data, 3):
             return
+        handle = latest_snapshot_window_handle(snapshot, handle)
         if await self._handle_human_blockers(ctx, state, snapshot, handle, meeting_data, "AFTER_LOGIN_CHECK", 3):
+            return
+        if detect_abnormal_meeting_snapshot(snapshot):
+            await self._need_human(
+                ctx,
+                state,
+                snapshot,
+                "SNAPSHOT_ABNORMAL",
+                "已打开腾讯会议，但窗口截图或控件树疑似尚未渲染完成。请在电脑端确认腾讯会议界面已稳定后继续。",
+                "AFTER_CLICK_JOIN_MEETING",
+                meeting_data,
+                3,
+                error={
+                    "code": "SNAPSHOT_ABNORMAL",
+                    "internal_code": "MEETING_SNAPSHOT_THUMBNAIL_TOO_SMALL",
+                    "detail": "腾讯会议 snapshot 重试后仍只有极小截图或单一 Qt 外壳控件",
+                    "suggestion": "请等待腾讯会议界面稳定后点击继续，或取消任务",
+                },
+            )
             return
 
         join_ref = select_interactable_ref_by_keywords(snapshot.data, JOIN_ENTRY_KEYWORDS, preferred_control_types={"Button", "ListItem", "Pane"})
@@ -92,6 +130,7 @@ class MeetingJoinSkill(BaseSkill):
             if recovered is None:
                 return
             snapshot = recovered
+            handle = latest_snapshot_window_handle(snapshot, handle)
         else:
             await state.step(4, "识别加入会议入口", "done", f"已选择加入会议入口 ref={join_ref['ref']}")
             allow_inferred = join_ref.get("candidate_source") == "control_tree_inferred"
@@ -101,14 +140,45 @@ class MeetingJoinSkill(BaseSkill):
                 return
             meeting_data["current_state"] = "JOIN_ENTRY_CLICKED"
             await asyncio.sleep(1)
+            await state.step(6, "识别会议码输入框", "running", "正在重新获取加入会议页面")
             snapshot = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
             await state.step(6, "识别会议码输入框", "running", "正在识别会议码输入框", snapshot=snapshot)
             if await self._fail_if_needed(ctx, state, snapshot, meeting_data, 6):
                 return
+            handle = latest_snapshot_window_handle(snapshot, handle)
 
         input_ref = select_edit_ref_by_keywords(snapshot.data, MEETING_CODE_INPUT_KEYWORDS)
         if not input_ref:
-            await self._need_human(ctx, state, snapshot, "MEETING_CODE_INPUT_NOT_FOUND", "未找到会议码输入框，请在电脑端打开加入会议输入页后继续", "AFTER_CLICK_JOIN_MEETING", meeting_data, 6)
+            if detect_cef_like_surface(snapshot.data):
+                await self._manual_completion_required(
+                    ctx,
+                    state,
+                    snapshot,
+                    "MEETING_CODE_INPUT_NOT_EXPOSED",
+                    "已尝试进入腾讯会议加入流程，但会议号输入框仍未暴露给 UIA/Win32。Phase 6 不能通过截图/OCR/坐标继续自动输入，请在电脑端手动完成入会后点击验证结果。",
+                    "VERIFY_MANUAL_COMPLETION",
+                    meeting_data,
+                    6,
+                    previous_safe_checkpoint="SNAPSHOT_JOIN_PAGE",
+                    error={
+                        "code": "MEETING_CODE_INPUT_NOT_EXPOSED",
+                        "internal_code": "MEETING_CODE_INPUT_NOT_EXPOSED",
+                        "detail": "腾讯会议界面仍是黑盒控件或未暴露安全可操作输入框",
+                        "suggestion": "请用户手动完成入会；Agent 仅验证最终是否进入会议/等候室",
+                    },
+                )
+            else:
+                await self._need_human(
+                    ctx,
+                    state,
+                    snapshot,
+                    "MEETING_CODE_INPUT_NOT_FOUND",
+                    "已进入加入会议流程，但未能识别会议号输入框。请在电脑端点击会议号输入框后继续。",
+                    "AFTER_CLICK_JOIN_MEETING",
+                    meeting_data,
+                    6,
+                    previous_safe_checkpoint="SNAPSHOT_JOIN_PAGE",
+                )
             return
         await state.step(6, "识别会议码输入框", "done", f"已选择会议码输入框 ref={input_ref['ref']}")
 
@@ -116,7 +186,7 @@ class MeetingJoinSkill(BaseSkill):
             "desktop_type_ref",
             desktop_type_ref(input_ref["ref"], input_ref["snapshot_id"], meeting_code, clear=True, app_name="tencent_meeting", input_purpose="meeting_code"),
         )
-        await state.step(7, "输入会议码", "done" if typed.status == "success" else "failed", f"已输入会议码 {masked_code}" if typed.status == "success" else typed.message)
+        await state.step(7, "输入会议码", "done" if typed.status == "success" else "failed", "已输入会议码" if typed.status == "success" else typed.message)
         if await self._fail_if_needed(ctx, state, typed, meeting_data, 7):
             return
         meeting_data["current_state"] = "MEETING_CODE_TYPED"
@@ -124,9 +194,11 @@ class MeetingJoinSkill(BaseSkill):
         snapshot = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
         if await self._fail_if_needed(ctx, state, snapshot, meeting_data, 8):
             return
+        handle = latest_snapshot_window_handle(snapshot, handle)
         if await self._handle_display_name(ctx, state, snapshot, handle, display_name, meeting_data):
             return
         snapshot = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
+        handle = latest_snapshot_window_handle(snapshot, handle)
         if await self._handle_pre_meeting(ctx, state, snapshot, handle, meeting_data):
             return
 
@@ -208,51 +280,254 @@ class MeetingJoinSkill(BaseSkill):
         await ctx.reporter.send_task_complete("failed", verify.message, self._observation(ctx, verify, meeting_data, verify.error), total_steps=TOTAL_STEPS)
 
     async def _try_url_scheme_or_human(self, ctx: SkillContext, state: "_MeetingSkillState", snapshot: ToolResult, handle: int | None, meeting_code: str, display_name: str | None, meeting_data: dict[str, Any]) -> ToolResult | None:
-        if detect_cef_like_surface(snapshot.data) and is_meeting_url_scheme_available():
+        if detect_cef_like_surface(snapshot.data):
             try:
-                url = build_safe_meeting_url("join", meeting_code=meeting_code, display_name=display_name)
+                url, probe = build_registered_meeting_url("join", meeting_code=meeting_code, display_name=display_name)
             except ValueError:
-                url = ""
+                url, probe = None, {"checked_schemes": [], "registered_schemes": [], "selected_scheme": None}
             if url:
-                launched = await state.tool("launch_meeting_url_scheme", launch_meeting_url_scheme(url))
+                try:
+                    launched = await state.tool("launch_meeting_url_scheme", asyncio.wait_for(launch_meeting_url_scheme(url), timeout=3))
+                except asyncio.TimeoutError:
+                    launched = ToolResult(
+                        "failed",
+                        "Tencent Meeting URL Scheme 启动超时",
+                        data={"url_scheme": {"attempted": True, "verified": False, "error_code": "URL_SCHEME_TIMEOUT"}},
+                        error={
+                            "code": "URL_SCHEME_TIMEOUT",
+                            "internal_code": "URL_SCHEME_LAUNCH_TIMEOUT",
+                            "detail": "URL Scheme 启动调用超过 3 秒",
+                            "suggestion": "请进入 human_confirmation_required，由用户在电脑端处理",
+                        },
+                    )
                 await state.step(4, "URL Scheme 降级", "done" if launched.status == "success" else "failed", launched.message)
                 await asyncio.sleep(2)
-                after_scheme = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
+                try:
+                    after_scheme = await state.tool("desktop_snapshot", asyncio.wait_for(snapshot_tencent_meeting(handle, include_screenshot=True), timeout=6))
+                except asyncio.TimeoutError:
+                    after_scheme = ToolResult(
+                        "failed",
+                        "URL Scheme 后重新识别腾讯会议窗口超时",
+                        data={"desktop": {"window_handle": handle}},
+                        error={
+                            "code": "TIMEOUT",
+                            "internal_code": "POST_URL_SCHEME_SNAPSHOT_TIMEOUT",
+                            "detail": "URL Scheme 后 desktop_snapshot 超过 6 秒",
+                            "suggestion": "请进入 human_confirmation_required，由用户在电脑端处理",
+                        },
+                    )
+                handle = latest_snapshot_window_handle(after_scheme, handle)
                 launched = self._with_url_scheme_verification(launched, snapshot, after_scheme)
                 meeting_data["url_scheme"] = launched.data.get("url_scheme")
                 if launched.status == "success":
                     return after_scheme
+                blocker = detect_url_scheme_protocol_dialog(after_scheme.data)
+                if blocker:
+                    await self._need_human(ctx, state, after_scheme, blocker["code"], blocker["detail"], "SNAPSHOT_MAIN_WINDOW", meeting_data, 4, error=blocker)
+                    return None
+                await self._manual_completion_required(
+                    ctx,
+                    state,
+                    after_scheme,
+                    launched.error.get("code", "URL_SCHEME_NOT_EFFECTIVE") if launched.error else "URL_SCHEME_NOT_EFFECTIVE",
+                    "已打开腾讯会议，但 URL Scheme 未能进入加入会议页，且腾讯会议内部按钮未暴露给 UIA/Win32。Phase 6 无法继续自动点击，请在电脑端手动完成入会后点击验证结果。",
+                    "VERIFY_MANUAL_COMPLETION",
+                    meeting_data,
+                    4,
+                    error=launched.error,
+                )
+                return None
+            error = {
+                "code": "URL_SCHEME_NOT_REGISTERED",
+                "internal_code": "URL_SCHEME_NOT_REGISTERED",
+                "detail": "HKCR\\wemeet 和 HKCR\\wemeetapp 均未发现可用 open command，已跳过 os.startfile",
+                "suggestion": "请在电脑端手动完成入会后点击验证结果",
+            }
+            meeting_data["url_scheme"] = probe
+            await self._manual_completion_required(ctx, state, snapshot, "URL_SCHEME_NOT_REGISTERED", "Tencent Meeting URL Scheme 未注册，且腾讯会议内部按钮未暴露给 UIA/Win32。Phase 6 无法继续自动点击，请在电脑端手动完成入会后点击验证结果。", "VERIFY_MANUAL_COMPLETION", meeting_data, 4, error=error)
+            return None
         reason = "CEF_LIKE_SURFACE_DETECTED" if detect_cef_like_surface(snapshot.data) else "JOIN_ENTRY_NOT_FOUND"
-        message = "腾讯会议内部按钮未暴露给 UIA/Win32，请在电脑端手动点击加入会议后继续" if reason == "CEF_LIKE_SURFACE_DETECTED" else "未找到加入会议入口，请在电脑端打开加入会议页后继续"
+        if reason == "CEF_LIKE_SURFACE_DETECTED":
+            await self._manual_completion_required(
+                ctx,
+                state,
+                snapshot,
+                reason,
+                "已打开腾讯会议，但内部按钮未暴露给 UIA/Win32，无法自动点击“加入会议”。Phase 6 不使用截图/OCR/坐标作为主流程，请在电脑端手动完成入会后点击验证结果。",
+                "VERIFY_MANUAL_COMPLETION",
+                meeting_data,
+                4,
+                error={
+                    "code": reason,
+                    "internal_code": reason,
+                    "detail": "腾讯会议只暴露窗口外壳，未发现可安全操作的业务候选控件",
+                    "suggestion": "请用户手动完成入会；Agent 仅验证最终是否进入会议/等候室",
+                },
+            )
+            return None
+        message = "已打开腾讯会议，但未能识别“加入会议”入口。请在电脑端点击“加入会议”后继续。"
         await self._need_human(ctx, state, snapshot, reason, message, "AFTER_CLICK_JOIN_MEETING", meeting_data, 4)
         return None
 
     async def _handle_human_blockers(self, ctx: SkillContext, state: "_MeetingSkillState", snapshot: ToolResult, handle: int | None, meeting_data: dict[str, Any], resume_point: str, step: int) -> bool:
-        blocker = detect_login_required(snapshot.data) or detect_permission_required(snapshot.data)
+        blocker = detect_url_scheme_protocol_dialog(snapshot.data) or detect_login_required(snapshot.data) or detect_permission_required(snapshot.data)
         if not blocker:
             return False
         await self._need_human(ctx, state, snapshot, blocker["code"], blocker["detail"], resume_point, meeting_data, step, error=blocker)
         return True
 
-    async def _need_human(self, ctx: SkillContext, state: "_MeetingSkillState", snapshot: ToolResult, reason: str, message: str, resume_point: str, meeting_data: dict[str, Any], step: int, error: dict[str, str] | None = None) -> None:
+    async def _need_human(
+        self,
+        ctx: SkillContext,
+        state: "_MeetingSkillState",
+        snapshot: ToolResult,
+        reason: str,
+        message: str,
+        resume_point: str,
+        meeting_data: dict[str, Any],
+        step: int,
+        error: dict[str, str] | None = None,
+        previous_safe_checkpoint: str = "SNAPSHOT_MAIN_WINDOW",
+    ) -> None:
         meeting_data["need_user_action"] = True
-        response = await build_human_confirmation_required(ctx, reason=reason, message=message, resume_point=resume_point, previous_safe_checkpoint="SNAPSHOT_MAIN_WINDOW", snapshot=snapshot, error=error)
+        response = await build_human_confirmation_required(ctx, reason=reason, message=message, resume_point=resume_point, previous_safe_checkpoint=previous_safe_checkpoint, snapshot=snapshot, error=error)
         if not response:
             await ctx.reporter.send_task_complete("failed", "等待人工确认超时", self._observation(ctx, snapshot, meeting_data, {"code": "TIMEOUT", "internal_code": "HUMAN_CONFIRMATION_TIMEOUT", "detail": message, "suggestion": "请重新发起任务"}), total_steps=step)
             return
         if response.get("selected_option") == "cancel":
             await ctx.reporter.send_task_complete("cancelled", "用户已取消加入腾讯会议", self._observation(ctx, snapshot, meeting_data, {"code": "USER_CANCELLED", "detail": "用户取消任务", "suggestion": "如需继续请重新发起任务"}), total_steps=step)
             return
+        state.resume_continue_count += 1
         await self._resume_after_human(ctx, state, snapshot, resume_point, meeting_data, step)
 
+    async def _manual_completion_required(
+        self,
+        ctx: SkillContext,
+        state: "_MeetingSkillState",
+        snapshot: ToolResult,
+        reason: str,
+        message: str,
+        resume_point: str,
+        meeting_data: dict[str, Any],
+        step: int,
+        error: dict[str, str] | None = None,
+        previous_safe_checkpoint: str = "SNAPSHOT_MAIN_WINDOW",
+    ) -> None:
+        meeting_data["need_user_action"] = True
+        meeting_data["current_state"] = reason
+        response = await build_manual_completion_required(ctx, reason=reason, message=message, resume_point=resume_point, previous_safe_checkpoint=previous_safe_checkpoint, snapshot=snapshot, error=error)
+        if not response:
+            await ctx.reporter.send_task_complete("failed", "等待用户手动完成超时", self._observation(ctx, snapshot, meeting_data, {"code": "TIMEOUT", "internal_code": "MANUAL_COMPLETION_TIMEOUT", "detail": message, "suggestion": "请重新发起任务，或在电脑端手动完成"}), total_steps=step)
+            return
+        if response.get("selected_option") == "cancel":
+            await ctx.reporter.send_task_complete("cancelled", "用户已取消加入腾讯会议", self._observation(ctx, snapshot, meeting_data, {"code": "USER_CANCELLED", "detail": "用户取消任务", "suggestion": "如需继续请重新发起任务"}), total_steps=step)
+            return
+        await self._verify_manual_completion(ctx, state, meeting_data, step)
+
+    async def _verify_manual_completion(self, ctx: SkillContext, state: "_MeetingSkillState", meeting_data: dict[str, Any], step: int) -> None:
+        await state.step(step, "验证手动完成结果", "running", "正在验证是否已进入腾讯会议或等候室")
+        try:
+            ready = await state.tool("ensure_tencent_meeting_ready", asyncio.wait_for(ensure_tencent_meeting_ready(timeout_ms=10000), timeout=12))
+        except asyncio.TimeoutError:
+            ready = ToolResult(
+                "timeout",
+                "验证手动完成时未找到腾讯会议窗口",
+                data={},
+                error={
+                    "code": "MEETING_WINDOW_NOT_FOUND_AFTER_MANUAL_COMPLETION",
+                    "internal_code": "MEETING_WINDOW_REACQUIRE_TIMEOUT",
+                    "detail": "用户手动处理后 12 秒内未能重新定位腾讯会议窗口",
+                    "suggestion": "请确认腾讯会议窗口已打开并处于前台后重新发起任务",
+                },
+            )
+        if ready.status != "success":
+            await ctx.reporter.send_task_complete("failed", ready.message, self._observation(ctx, ready, meeting_data, ready.error), total_steps=step)
+            return
+        handle = ready.data.get("window_handle")
+        verify = await state.tool("verify_meeting_entered", verify_meeting_entered(window_handle=handle, timeout_ms=5000))
+        state_name = verify.data.get("meeting_state") or ("TIMEOUT" if verify.status == "timeout" else "UNKNOWN")
+        if state_name in {"JOINED", "WAITING_ROOM", "PRE_MEETING_SETTING"}:
+            meeting_data["current_state"] = state_name
+            meeting_data["entered_meeting"] = state_name in {"JOINED", "WAITING_ROOM"}
+            meeting_data["need_user_action"] = state_name == "PRE_MEETING_SETTING"
+            await state.step(step, "验证手动完成结果", "done", verify.message, snapshot=verify)
+            message = "已验证用户手动完成入会" if state_name in {"JOINED", "WAITING_ROOM"} else "已验证用户进入会前设置页，需要用户继续确认音视频设置"
+            await ctx.reporter.send_task_complete("success", message, self._observation(ctx, verify, meeting_data, None), total_steps=step)
+            return
+        error = {
+            "code": "MANUAL_COMPLETION_NOT_VERIFIED",
+            "internal_code": state_name,
+            "detail": "用户确认手动完成后，Agent 未检测到会议中、等候室或会前设置页",
+            "suggestion": "请在电脑端手动完成入会，或重新发起任务",
+        }
+        meeting_data["current_state"] = "MANUAL_COMPLETION_NOT_VERIFIED"
+        meeting_data["entered_meeting"] = False
+        meeting_data["need_user_action"] = True
+        await state.step(step, "验证手动完成结果", "failed", "未能验证手动入会成功", snapshot=verify)
+        await ctx.reporter.send_task_complete("failed", "未能验证手动入会成功", self._observation(ctx, verify, meeting_data, error), total_steps=step)
+
     async def _resume_after_human(self, ctx: SkillContext, state: "_MeetingSkillState", snapshot: ToolResult, resume_point: str, meeting_data: dict[str, Any], step: int) -> None:
-        desktop = snapshot.data.get("desktop") or {}
-        handle = desktop.get("window_handle")
-        meeting_code = "".join(ch for ch in str(ctx.params.get("meeting_code") or "") if ch.isdigit())
+        meeting_code = str(ctx.params.get("meeting_code") or "").strip()
         display_name = sanitize_display_name(ctx.params.get("display_name"))
-        resumed = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
+        if resume_point == "VERIFY_MANUAL_COMPLETION":
+            await self._verify_manual_completion(ctx, state, meeting_data, step)
+            return
+
+        await state.step(step, "继续执行", "running", "已收到人工确认，正在重新定位腾讯会议窗口")
+        try:
+            ready = await state.tool("ensure_tencent_meeting_ready", asyncio.wait_for(ensure_tencent_meeting_ready(timeout_ms=10000), timeout=12))
+        except asyncio.TimeoutError:
+            ready = ToolResult(
+                "timeout",
+                "继续执行后重新查找腾讯会议窗口超时",
+                data={},
+                error={
+                    "code": "MEETING_WINDOW_NOT_FOUND_AFTER_CONTINUE",
+                    "internal_code": "MEETING_WINDOW_REACQUIRE_TIMEOUT",
+                    "detail": "人工确认后 12 秒内未能重新定位腾讯会议窗口",
+                    "suggestion": "请确认腾讯会议窗口已打开并处于前台后再次点击继续，或取消任务",
+                },
+            )
+        await state.step(step, "重新定位腾讯会议窗口", "done" if ready.status == "success" else "failed", ready.message)
+        if ready.status != "success":
+            await self._resume_failed(ctx, state, ready, meeting_data, ready.error.get("code", "MEETING_WINDOW_CLOSED") if ready.error else "MEETING_WINDOW_CLOSED", "继续执行后未找到可用的腾讯会议窗口", resume_point, step)
+            return
+
+        handle = ready.data.get("window_handle")
+        await state.step(step, "人工处理后重新 snapshot", "running", "正在获取最新腾讯会议窗口截图")
+        try:
+            resumed = await state.tool("desktop_snapshot", asyncio.wait_for(snapshot_tencent_meeting(handle, include_screenshot=True), timeout=20))
+        except asyncio.TimeoutError:
+            resumed = ToolResult(
+                "timeout",
+                "继续执行后重新识别腾讯会议窗口超时",
+                data={"desktop": {"window_handle": handle}},
+                error={
+                    "code": "TIMEOUT",
+                    "internal_code": "RESUME_SNAPSHOT_TIMEOUT",
+                    "detail": "人工确认后 desktop_snapshot 超过 20 秒",
+                    "suggestion": "请确认腾讯会议窗口已稳定后再次点击继续，或取消任务",
+                },
+            )
         await state.step(step, "人工处理后重新 snapshot", "done" if resumed.status == "success" else "failed", resumed.message, snapshot=resumed)
+        if resumed.error and resumed.error.get("code") == "WINDOW_HANDLE_INVALID":
+            await self._resume_failed(ctx, state, resumed, meeting_data, "MEETING_WINDOW_HANDLE_INVALID", "继续执行后腾讯会议窗口句柄已失效", resume_point, step)
+            return
         if await self._fail_if_needed(ctx, state, resumed, meeting_data, step):
+            return
+        handle = latest_snapshot_window_handle(resumed, handle)
+
+        verify_after_human = await state.tool("verify_meeting_entered", verify_meeting_entered(window_handle=handle, timeout_ms=3000))
+        state_name = verify_after_human.data.get("meeting_state") or ("TIMEOUT" if verify_after_human.status == "timeout" else "UNKNOWN")
+        if state_name in {"JOINED", "WAITING_ROOM", "PRE_MEETING_SETTING"}:
+            meeting_data["current_state"] = state_name
+            meeting_data["entered_meeting"] = state_name in {"JOINED", "WAITING_ROOM"}
+            meeting_data["need_user_action"] = state_name == "PRE_MEETING_SETTING"
+            message = "用户处理后已检测到腾讯会议会议中或等候室" if state_name in {"JOINED", "WAITING_ROOM"} else "用户处理后已进入会前设置页，需要用户继续确认音视频设置"
+            await ctx.reporter.send_task_complete("success", message, self._observation(ctx, verify_after_human, meeting_data, None), total_steps=step)
+            return
+        if state_name in {"MEETING_PASSWORD_REQUIRED", "LOGIN_REQUIRED", "PERMISSION_REQUIRED"} and resume_point != "AFTER_PERMISSION_CONFIRM":
+            await self._need_human(ctx, state, verify_after_human, state_name, verify_after_human.message, "AFTER_PERMISSION_CONFIRM", meeting_data, step, error=verify_after_human.error)
             return
 
         if resume_point == "AFTER_PERMISSION_CONFIRM":
@@ -277,12 +552,22 @@ class MeetingJoinSkill(BaseSkill):
                     if clicked.status == "success":
                         await asyncio.sleep(1)
                         resumed = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
+                        handle = latest_snapshot_window_handle(resumed, handle)
                         input_ref = select_edit_ref_by_keywords(resumed.data, MEETING_CODE_INPUT_KEYWORDS)
             if not input_ref:
-                await self._resume_failed(ctx, resumed, meeting_data, "MEETING_CODE_INPUT_NOT_FOUND", "继续执行后仍未找到会议码输入框", step)
+                if detect_cef_like_surface(resumed.data):
+                    error = {
+                        "code": "MEETING_CODE_INPUT_NOT_EXPOSED",
+                        "internal_code": "MEETING_CODE_INPUT_NOT_EXPOSED",
+                        "detail": "继续执行后腾讯会议仍只暴露黑盒窗口，未发现会议码输入框",
+                        "suggestion": "请用户手动完成入会；Agent 仅验证最终是否进入会议/等候室",
+                    }
+                    await self._manual_completion_required(ctx, state, resumed, "MEETING_CODE_INPUT_NOT_EXPOSED", "继续执行后仍无法识别会议码输入框。Phase 6 无法继续自动操作该黑盒界面，请在电脑端手动完成入会后点击验证结果。", "VERIFY_MANUAL_COMPLETION", meeting_data, step, error=error)
+                    return
+                await self._resume_failed(ctx, state, resumed, meeting_data, "MEETING_CODE_INPUT_NOT_FOUND", "继续执行后仍未找到会议码输入框", resume_point, step)
                 return
             if not meeting_code:
-                await self._resume_failed(ctx, resumed, meeting_data, "MISSING_MEETING_CODE", "继续执行时缺少会议码，无法恢复入会流程", step)
+                await self._resume_failed(ctx, state, resumed, meeting_data, "MISSING_MEETING_CODE", "继续执行时缺少会议码，无法恢复入会流程", resume_point, step)
                 return
             typed = await state.tool(
                 "desktop_type_ref",
@@ -291,6 +576,7 @@ class MeetingJoinSkill(BaseSkill):
             if await self._fail_if_needed(ctx, state, typed, meeting_data, step):
                 return
             after_type = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
+            handle = latest_snapshot_window_handle(after_type, handle)
             name_ref = select_display_name_input_ref(after_type.data)
             if name_ref:
                 current_value = str(name_ref.get("value") or "").strip()
@@ -299,13 +585,14 @@ class MeetingJoinSkill(BaseSkill):
                     if await self._fail_if_needed(ctx, state, typed_name, meeting_data, step):
                         return
                 elif not current_value:
-                    await self._resume_failed(ctx, after_type, meeting_data, "DISPLAY_NAME_INPUT_REQUIRED", "继续执行后检测到入会名称为空，恢复流程不再重复请求人工确认", step)
+                    await self._resume_failed(ctx, state, after_type, meeting_data, "DISPLAY_NAME_INPUT_REQUIRED", "继续执行后检测到入会名称为空", "AFTER_DISPLAY_NAME_INPUT", step)
                     return
             after_name = await state.tool("desktop_snapshot", snapshot_tencent_meeting(handle, include_screenshot=True))
+            handle = latest_snapshot_window_handle(after_name, handle)
             if detect_pre_meeting_settings(after_name.data):
                 final_join = select_interactable_ref_by_keywords(after_name.data, FINAL_JOIN_KEYWORDS, preferred_control_types={"Button", "ListItem", "Pane"})
                 if not final_join:
-                    await self._resume_failed(ctx, after_name, meeting_data, "PRE_MEETING_SETTING_UNRESOLVED", "继续执行后检测到会前设置页，但未找到最终加入按钮", step)
+                    await self._resume_failed(ctx, state, after_name, meeting_data, "PRE_MEETING_SETTING_UNRESOLVED", "继续执行后检测到会前设置页，但未找到最终加入按钮", "AFTER_PRE_MEETING_SETTING", step)
                     return
                 allow_inferred = final_join.get("candidate_source") == "control_tree_inferred"
                 clicked_pre = await state.tool("desktop_click_ref", desktop_click_ref(final_join["ref"], final_join["snapshot_id"], allow_inferred=allow_inferred))
@@ -317,12 +604,12 @@ class MeetingJoinSkill(BaseSkill):
             await self._click_final_join_or_fail(ctx, state, after_name, handle, meeting_data, step)
             return
 
-        await self._resume_failed(ctx, resumed, meeting_data, "UNKNOWN_RESUME_POINT", f"不支持的恢复点：{resume_point}", step)
+        await self._resume_failed(ctx, state, resumed, meeting_data, "UNKNOWN_RESUME_POINT", f"不支持的恢复点：{resume_point}", "SNAPSHOT_MAIN_WINDOW", step)
 
     async def _click_final_join_or_fail(self, ctx: SkillContext, state: "_MeetingSkillState", snapshot: ToolResult, handle: int | None, meeting_data: dict[str, Any], step: int) -> None:
         final_join = select_interactable_ref_by_keywords(snapshot.data, FINAL_JOIN_KEYWORDS, preferred_control_types={"Button", "ListItem", "Pane"})
         if not final_join:
-            await self._resume_failed(ctx, snapshot, meeting_data, "CONFIRM_JOIN_NOT_FOUND", "继续执行后仍未找到最终加入按钮", step)
+            await self._resume_failed(ctx, state, snapshot, meeting_data, "CONFIRM_JOIN_NOT_FOUND", "继续执行后仍未找到最终加入按钮", "AFTER_TYPE_MEETING_CODE", step)
             return
         allow_inferred = final_join.get("candidate_source") == "control_tree_inferred"
         clicked = await state.tool("desktop_click_ref", desktop_click_ref(final_join["ref"], final_join["snapshot_id"], allow_inferred=allow_inferred))
@@ -331,11 +618,15 @@ class MeetingJoinSkill(BaseSkill):
         await asyncio.sleep(2)
         await self._verify_join_result(ctx, state, handle, meeting_data)
 
-    async def _resume_failed(self, ctx: SkillContext, snapshot: ToolResult, meeting_data: dict[str, Any], code: str, message: str, step: int) -> None:
+    async def _resume_failed(self, ctx: SkillContext, state: "_MeetingSkillState", snapshot: ToolResult, meeting_data: dict[str, Any], code: str, message: str, resume_point: str, step: int) -> None:
         meeting_data["current_state"] = code
         meeting_data["entered_meeting"] = False
         meeting_data["need_user_action"] = True
-        error = {"code": code, "internal_code": code, "detail": message, "suggestion": "请重新发起任务，或在电脑端确认腾讯会议当前界面"}
+        if state.resume_continue_count < 2:
+            error = {"code": code, "internal_code": code, "detail": message, "suggestion": "请在电脑端确认腾讯会议当前界面后再次点击继续，或取消任务"}
+            await self._need_human(ctx, state, snapshot, code, message, resume_point, meeting_data, step, error=error)
+            return
+        error = {"code": "RESUME_FAILED", "internal_code": code, "detail": message, "suggestion": "连续 2 次继续执行后仍无法恢复，请重新发起任务或在电脑端手动完成"}
         await ctx.reporter.send_task_complete("failed", message, self._observation(ctx, snapshot, meeting_data, error), total_steps=step)
 
     async def _fail_if_needed(self, ctx: SkillContext, state: "_MeetingSkillState", result: ToolResult, meeting_data: dict[str, Any], step: int) -> bool:
@@ -399,6 +690,7 @@ class _MeetingSkillState:
         self.ctx = ctx
         self.total_steps = total_steps
         self.tool_calls = 0
+        self.resume_continue_count = 0
 
     async def step(self, index: int, name: str, status: str, message: str, snapshot: ToolResult | None = None) -> None:
         await self.ctx.reporter.send_step_update(

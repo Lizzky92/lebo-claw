@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 
 class SensitiveDataFilter:
     IMAGE_PREFIXES = ("data:image/",)
+    MASKED_MEETING_CODE_RE = re.compile(r"^<meeting_code:\d+ digits>$")
 
     @classmethod
     def sanitize(cls, obj: Any) -> Any:
@@ -20,13 +22,15 @@ class SensitiveDataFilter:
     def _sanitize_value(cls, key: str, value: Any) -> Any:
         key_lower = (key or "").lower()
         if isinstance(value, str) and ("meeting_code" in key_lower or key in {"会议码", "会议号"}):
+            if cls.MASKED_MEETING_CODE_RE.fullmatch(value):
+                return value
             digits = re.sub(r"\D+", "", value)
             return f"<meeting_code:{len(digits)} digits>" if digits else "<meeting_code>"
         if isinstance(value, str) and any(value.startswith(prefix) for prefix in cls.IMAGE_PREFIXES):
             return f"<base64:{len(value)} chars>"
         if isinstance(value, str):
             value = re.sub(
-                r"((?:meeting[_\s-]*code|meeting[_\s-]*id|会议码|会议号)\s*[=:：]?\s*)([0-9][0-9\s-]{2,30}[0-9])",
+                r"((?:meeting[_\s-]*code|meeting[_\s-]*id|会议\s*ID|会议码|会议号)\s*(?:是|为)?\s*[=:：]?\s*)([0-9][0-9\s-]{2,30}[0-9])",
                 cls._mask_meeting_code_match,
                 value,
                 flags=re.IGNORECASE,
@@ -50,5 +54,9 @@ class SensitiveDataFilter:
 
 
 def log_event(prefix: str, payload: Any) -> None:
-    safe_payload = SensitiveDataFilter.sanitize(payload)
+    try:
+        payload_for_log = copy.deepcopy(payload)
+    except Exception:
+        payload_for_log = payload
+    safe_payload = SensitiveDataFilter.sanitize(payload_for_log)
     print(f"{prefix}: {json.dumps(safe_payload, ensure_ascii=False)}")

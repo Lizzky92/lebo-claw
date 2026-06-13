@@ -61,6 +61,35 @@ def _activate_ref_window(item: DesktopRef) -> ToolResult | None:
     return None if active.status == "success" else active
 
 
+def _invoke_or_click_raw(item: DesktopRef) -> None:
+    try:
+        item.raw.invoke()
+    except Exception:
+        item.raw.click_input()
+
+
+def _set_text_raw(item: DesktopRef, text: str, clear: bool) -> None:
+    if clear:
+        item.raw.set_edit_text("")
+    try:
+        item.raw.set_edit_text(text)
+    except Exception:
+        item.raw.type_keys(text, with_spaces=True, set_foreground=True)
+
+
+def _read_text_raw(item: DesktopRef) -> str:
+    value = None
+    for method in ("get_value", "window_text", "texts"):
+        try:
+            raw_value = getattr(item.raw, method)()
+            value = " ".join(raw_value) if isinstance(raw_value, list) else str(raw_value)
+            if value:
+                break
+        except Exception:
+            continue
+    return (value or "")[:500]
+
+
 async def desktop_click_ref(ref: str, snapshot_id: str, allow_inferred: bool = False) -> ToolResult:
     start = time.perf_counter()
     item, invalid = _validate_ref_for_action(ref, snapshot_id)
@@ -80,15 +109,12 @@ async def desktop_click_ref(ref: str, snapshot_id: str, allow_inferred: bool = F
             },
             duration_ms=_duration_ms(start),
         )
-    activation_error = _activate_ref_window(item)
+    activation_error = await asyncio.to_thread(_activate_ref_window, item)
     if activation_error:
         activation_error.duration_ms = _duration_ms(start)
         return activation_error
     try:
-        try:
-            item.raw.invoke()
-        except Exception:
-            item.raw.click_input()
+        await asyncio.to_thread(_invoke_or_click_raw, item)
         return ToolResult(
             "success",
             f"已点击 desktop ref={ref}",
@@ -150,17 +176,12 @@ async def desktop_type_ref(
             },
             duration_ms=_duration_ms(start),
         )
-    activation_error = _activate_ref_window(item)
+    activation_error = await asyncio.to_thread(_activate_ref_window, item)
     if activation_error:
         activation_error.duration_ms = _duration_ms(start)
         return activation_error
     try:
-        if clear:
-            item.raw.set_edit_text("")
-        try:
-            item.raw.set_edit_text(text)
-        except Exception:
-            item.raw.type_keys(text, with_spaces=True, set_foreground=True)
+        await asyncio.to_thread(_set_text_raw, item, text, clear)
         return ToolResult(
             "success",
             f"已向 desktop ref={ref} 输入文本",
@@ -201,16 +222,7 @@ async def desktop_get_text_ref(ref: str, snapshot_id: str) -> ToolResult:
             duration_ms=_duration_ms(start),
         )
     try:
-        value = None
-        for method in ("get_value", "window_text", "texts"):
-            try:
-                raw_value = getattr(item.raw, method)()
-                value = " ".join(raw_value) if isinstance(raw_value, list) else str(raw_value)
-                if value:
-                    break
-            except Exception:
-                continue
-        value = (value or "")[:500]
+        value = await asyncio.to_thread(_read_text_raw, item)
         return ToolResult(
             "success",
             f"已读取 desktop ref={ref} 文本",
@@ -241,7 +253,12 @@ async def desktop_wait_for_control(
     start = time.perf_counter()
     deadline = time.perf_counter() + min(max(timeout_ms, 500), 30000) / 1000
     while time.perf_counter() < deadline:
-        snapshot = desktop_snapshot(window_title=window_title, window_handle=window_handle, include_screenshot=False)
+        snapshot = await asyncio.to_thread(
+            desktop_snapshot,
+            window_title=window_title,
+            window_handle=window_handle,
+            include_screenshot=False,
+        )
         if snapshot.status == "success":
             controls = (snapshot.data.get("desktop") or {}).get("controls") or []
             for control in controls:
@@ -286,7 +303,12 @@ async def desktop_find_control(
     start = time.perf_counter()
     deadline = time.perf_counter() + min(max(timeout_ms, 500), 30000) / 1000
     while time.perf_counter() < deadline:
-        snapshot = desktop_snapshot(window_title=window_title, window_handle=window_handle, include_screenshot=False)
+        snapshot = await asyncio.to_thread(
+            desktop_snapshot,
+            window_title=window_title,
+            window_handle=window_handle,
+            include_screenshot=False,
+        )
         if snapshot.status == "success":
             controls = (snapshot.data.get("desktop") or {}).get("controls") or []
             for control in controls:
@@ -322,7 +344,7 @@ async def desktop_find_control(
 
 
 async def desktop_close_popup(popup_title_contains: str) -> ToolResult:
-    list_result = desktop_list_windows()
+    list_result = await asyncio.to_thread(desktop_list_windows)
     if list_result.status != "success":
         return list_result
     sensitive = ("登录", "扫码", "支付", "验证码", "权限", "安全", "password", "login", "verify")
@@ -341,10 +363,10 @@ async def desktop_close_popup(popup_title_contains: str) -> ToolResult:
                     "suggestion": "请用户人工处理该弹窗",
                 },
             )
-        item = desktop_activate_window(window_handle=window.get("handle"))
+        item = await asyncio.to_thread(desktop_activate_window, window_handle=window.get("handle"))
         if item.status != "success":
             return item
-        snapshot = desktop_snapshot(window_handle=window.get("handle"), include_screenshot=True)
+        snapshot = await asyncio.to_thread(desktop_snapshot, window_handle=window.get("handle"), include_screenshot=True)
         if snapshot.status != "success":
             return snapshot
         desktop = snapshot.data.get("desktop") or {}

@@ -88,7 +88,12 @@ async def verify_meeting_entered(
     last_snapshot = None
     last_state = "UNKNOWN"
     while time.perf_counter() < deadline:
-        snapshot = desktop_snapshot(window_title=window_title, window_handle=window_handle, include_screenshot=True)
+        snapshot = await asyncio.to_thread(
+            desktop_snapshot,
+            window_title=window_title,
+            window_handle=window_handle,
+            include_screenshot=True,
+        )
         if snapshot.status == "success":
             last_snapshot = snapshot
             state = _classify_meeting_state(snapshot.data)

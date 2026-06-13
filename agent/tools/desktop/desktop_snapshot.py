@@ -253,6 +253,23 @@ def _thumbnail(window: Any) -> tuple[str | None, str | None]:
         return None, repr(exc)
 
 
+def _looks_like_invalid_window(title: str, refs: list[DesktopRef], screenshot_error: str | None) -> bool:
+    if screenshot_error and "InvalidWindowHandle" in screenshot_error:
+        return True
+    if title:
+        return False
+    if not refs:
+        return False
+    return all(
+        not item.name
+        and not item.control_type
+        and not item.enabled
+        and not item.visible
+        and item.bounding_box == {"x": 0, "y": 0, "w": 0, "h": 0}
+        for item in refs
+    )
+
+
 def desktop_snapshot(
     window_title: str | None = None,
     window_handle: int | None = None,
@@ -306,6 +323,20 @@ def desktop_snapshot(
             }
             if screenshot_error:
                 desktop_data["desktop"]["screenshot_error"] = screenshot_error
+            if _looks_like_invalid_window(title, selected_refs, screenshot_error):
+                return ToolResult(
+                    "failed",
+                    "desktop_snapshot 目标窗口句柄已失效",
+                    data=desktop_data,
+                    observation={"screenshot_thumbnail": screenshot_thumbnail, "active_window_title": title},
+                    error={
+                        "code": "WINDOW_HANDLE_INVALID",
+                        "internal_code": "DESKTOP_WINDOW_HANDLE_INVALID",
+                        "detail": screenshot_error or "目标窗口标题为空且控件树为空壳，疑似窗口句柄已失效",
+                        "suggestion": "请重新查找目标窗口后再执行 desktop_snapshot",
+                    },
+                    duration_ms=_duration_ms(start),
+                )
             return ToolResult(
                 "success",
                 f"desktop_snapshot 已获取：{title}",

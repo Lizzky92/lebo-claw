@@ -59,25 +59,40 @@ MEETING_JOIN_KEYWORDS = (
 MEETING_CREATE_KEYWORDS = (
     "创建",
     "创建会议",
+    "创建腾讯会议",
     "开一个",
     "开个",
     "快速会议",
+    "快速腾讯会议",
     "发起",
+    "发起会议",
+    "发起腾讯会议",
+    "发起快速会议",
     "马上开会",
     "开会",
 )
 MEETING_SCHEDULE_KEYWORDS = (
     "预约",
     "预定",
+    "安排",
+    "主题",
     "会议主题",
     "填写主题",
+    "日程",
+    "明天",
+    "后天",
+    "上午",
+    "下午",
+    "晚上",
     "schedule",
 )
 PROBE_MEETING_KEYWORDS = (
+    "搜索",
+    "查找",
     "探测",
     "识别",
-    "查找",
     "查看控件",
+    "检测",
     "检查控件",
     "查看腾讯会议控件",
     "检查腾讯会议控件",
@@ -104,9 +119,6 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
     if "测试桌面" in cleaned or "桌面自动化" in cleaned or "测试桌面控件" in cleaned or "desktopsmoke" in cleaned:
         skill_name = "DesktopSmokeTestSkill"
         params = {"app_name": "notepad", "text": "LEBO CLAW desktop smoke test"}
-    elif _contains_meeting_schedule_intent(cleaned):
-        skill_name = "UnsupportedTargetSkill"
-        params = {"target": "meeting_schedule", "planned_phase": "Phase 7"}
     elif _contains_meeting_join_intent(cleaned, user_input):
         meeting_code = extract_meeting_code(user_input)
         is_valid, warning = validate_meeting_code(meeting_code)
@@ -116,6 +128,9 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
             "display_name": None,
             "warning": warning if is_valid else None,
         }
+    elif _contains_meeting_schedule_intent(cleaned):
+        skill_name = "UnsupportedTargetSkill"
+        params = {"target": "meeting_schedule", "planned_phase": "Phase 7"}
     elif _contains_meeting_create_intent(cleaned):
         skill_name = "Meeting_Create_Quick_Skill"
         params = {"display_name": None}
@@ -179,7 +194,7 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
         "skill_name": skill_name,
         "params": params,
         "observation_level": "full" if skill_name in {"DesktopOpenAppSkill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill", "Meeting_Join_Skill", "Meeting_Create_Quick_Skill"} else "light",
-        "timeout_ms": 90000 if skill_name in {"Movie_Play_Skill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill", "Meeting_Join_Skill", "Meeting_Create_Quick_Skill"} else 60000,
+        "timeout_ms": 360000 if skill_name in {"Meeting_Join_Skill", "Meeting_Create_Quick_Skill"} else (90000 if skill_name in {"Movie_Play_Skill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill"} else 60000),
     }
 
 
@@ -293,11 +308,16 @@ def _contains_meeting_intent(cleaned: str) -> bool:
         "会议码",
         "会议号",
         "创建会议",
+        "创建腾讯会议",
         "开一个会议",
         "开个会议",
         "快速会议",
+        "快速腾讯会议",
+        "发起会议",
+        "发起腾讯会议",
         "预约会议",
         "预定会议",
+        "安排会议",
         "预约",
         "预定",
     )
@@ -321,12 +341,14 @@ def _contains_meeting_join_intent(cleaned: str, user_input: str) -> bool:
 
 
 def _contains_meeting_create_intent(cleaned: str) -> bool:
-    if not (_contains_meeting_intent(cleaned) or "开会" in cleaned or "马上开会" in cleaned or "快速会议" in cleaned):
+    if not (_contains_meeting_intent(cleaned) or any(keyword in cleaned for keyword in ("开会", "马上开会", "快速会议", "快速腾讯会议", "发起会议", "发起腾讯会议"))):
         return False
     return any(keyword in cleaned for keyword in MEETING_CREATE_KEYWORDS)
 
 
 def _contains_meeting_probe_intent(cleaned: str) -> bool:
+    if cleaned in {"打开腾讯会议", "打开腾讯会议客户端"}:
+        return True
     return _contains_meeting_intent(cleaned) and any(keyword in cleaned for keyword in PROBE_MEETING_KEYWORDS)
 
 

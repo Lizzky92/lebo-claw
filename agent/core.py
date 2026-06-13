@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import platform
 import socket
 import time
@@ -26,6 +27,14 @@ from tools.desktop.desktop_url_scheme import launch_meeting_url_scheme
 from tools.desktop.desktop_verify import verify_meeting_entered
 
 
+DEFAULT_TASK_TIMEOUT_SECONDS = 60
+SKILL_TASK_TIMEOUT_SECONDS = {
+    "Meeting_Join_Skill": 360,
+    "Meeting_Create_Quick_Skill": 360,
+}
+MAX_TASK_TIMEOUT_SECONDS = 420
+
+
 class AgentCore:
     """Minimal stateless Agent Core for Phase 2 skill execution."""
 
@@ -33,7 +42,7 @@ class AgentCore:
         self.agent_id = agent_id
         self.hostname = socket.gethostname()
         self.os_version = platform.platform()
-        self.agent_version = "1.2.2"
+        self.agent_version = "1.2.3"
         self.status = "idle"
         self.current_task_id: str | None = None
         self._human_response_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -77,6 +86,8 @@ class AgentCore:
             "hostname": self.hostname,
             "os_version": self.os_version,
             "agent_version": self.agent_version,
+            "status": self.status,
+            "current_task_id": self.current_task_id,
             "capabilities": self.capabilities,
         }
 
@@ -91,7 +102,7 @@ class AgentCore:
         }
 
     def reserve_task(self, task_id: str) -> bool:
-        if self.status == "executing" and self.current_task_id is not None:
+        if self.current_task_id is not None or self.status in {"executing", "waiting_human_confirmation"}:
             return False
         self.status = "executing"
         self.current_task_id = task_id
@@ -129,6 +140,12 @@ class AgentCore:
         waiter.set_result(message)
         return True
 
+    def _task_timeout_seconds(self, message: dict[str, Any], skill_name: str) -> float:
+        timeout_ms = message.get("timeout_ms") or message.get("max_task_timeout_ms")
+        if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
+            return min(float(timeout_ms) / 1000, MAX_TASK_TIMEOUT_SECONDS)
+        return float(SKILL_TASK_TIMEOUT_SECONDS.get(skill_name, DEFAULT_TASK_TIMEOUT_SECONDS))
+
     async def reject_busy(self, message: dict[str, Any], websocket_client: Any) -> None:
         task_id = message.get("task_id") or ""
         skill_name = message.get("skill_name") or "UnknownSkill"
@@ -141,8 +158,8 @@ class AgentCore:
         )
         error = {
             "code": "AGENT_BUSY",
-            "detail": "Agent 当前已有任务正在执行",
-            "suggestion": "请等待当前任务完成后再发起新任务",
+            "detail": "当前任务正在执行或等待人工确认",
+            "suggestion": "请先完成当前任务，点击继续执行或取消任务",
         }
         observation = reporter.build_observation(
             data={"current_task_id": self.current_task_id},
@@ -150,7 +167,7 @@ class AgentCore:
         )
         await reporter.send_task_complete(
             status="failed",
-            message="Windows Agent 正在执行其他任务，请稍后再试",
+            message="当前任务正在执行或等待人工确认，请先完成当前任务",
             final_observation=observation,
             total_steps=0,
         )
@@ -199,10 +216,25 @@ class AgentCore:
                 )
                 return
 
-            await skill.run(ctx)
+            timeout_seconds = self._task_timeout_seconds(message, skill_name)
+            await asyncio.wait_for(skill.run(ctx), timeout=timeout_seconds)
             print(f"[agent] sent task_complete task_id={task_id}")
         except asyncio.CancelledError:
             raise
+        except asyncio.TimeoutError:
+            error = {
+                "code": "TASK_TIMEOUT",
+                "internal_code": "TASK_TIMEOUT",
+                "detail": f"{skill_name} exceeded task timeout",
+                "suggestion": "请重新发起任务，或先在电脑端确认腾讯会议当前状态",
+            }
+            observation = reporter.build_observation(error=error)
+            await reporter.send_task_complete(
+                status="failed",
+                message="任务执行超时，已自动释放 Agent",
+                final_observation=observation,
+                total_steps=0,
+            )
         except Exception as exc:
             error = {
                 "code": "SKILL_EXECUTION_ERROR",
@@ -257,8 +289,10 @@ class AgentCore:
             }
         else:
             try:
-                value = tool(**params)
-                value = await value if hasattr(value, "__await__") else value
+                if inspect.iscoroutinefunction(tool):
+                    value = await tool(**params)
+                else:
+                    value = await asyncio.to_thread(tool, **params)
                 result = value.to_dict()
             except Exception as exc:
                 result = {

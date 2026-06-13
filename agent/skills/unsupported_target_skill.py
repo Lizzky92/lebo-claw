@@ -40,7 +40,7 @@ class UnsupportedTargetSkill(BaseSkill):
         if target == "movie_play":
             return "当前阶段已支持 Movie_Play_Skill；请使用电影播放类指令触发"
         if target == "meeting":
-            return "当前阶段尚未实现真实腾讯会议控制"
+            return "当前 Phase 6 支持加入腾讯会议和快速创建会议；其他会议操作尚未实现"
         if target == "meeting_schedule":
             return "Phase 6 不实现预约/预定腾讯会议，也不填写会议主题"
         return "当前阶段尚未实现该目标场景"
@@ -49,7 +49,7 @@ class UnsupportedTargetSkill(BaseSkill):
         if target == "movie_play":
             return "请尝试“搜索一部热门电影并播放相关视频”"
         if target == "meeting":
-            return "该能力将在 Phase 6 / Phase 7 实现，当前 Phase 5 只支持腾讯会议控件探测，不执行加入、创建或预约"
+            return "当前 Phase 6 可尝试“加入腾讯会议，会议码1234”“创建一个腾讯会议”或“打开腾讯会议”；预约/预定和其他会议操作将在后续阶段支持"
         if target == "meeting_schedule":
             return "预约腾讯会议将在 Phase 7 实现；当前 Phase 6 仅支持加入会议和快速创建会议"
         return f"请在 {planned_phase} 实现对应 Tool 与 Skill 后再支持"

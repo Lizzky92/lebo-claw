@@ -11,7 +11,7 @@ def extract_meeting_code(text: str) -> str | None:
     """Extract a Tencent Meeting code as pure digits without guessing missing values."""
     raw = text or ""
     patterns = (
-        r"(?:会议码|会议号|腾讯会议号|meeting\s*(?:id|code))\s*(?:是|为)?\s*[：:\-]?\s*([0-9][0-9\s\-]{2,30}[0-9])",
+        r"(?:会议码|会议号|腾讯会议号|会议\s*ID|meeting\s*(?:id|code))\s*(?:是|为)?\s*[：:\-]?\s*([0-9][0-9\s\-]{2,30}[0-9])",
         r"(?:加入会议|加入腾讯会议|进入腾讯会议|参加腾讯会议)\s*[，,：:\s]*([0-9][0-9\s\-]{2,30}[0-9])",
     )
     for pattern in patterns:
@@ -28,8 +28,10 @@ def extract_meeting_code(text: str) -> str | None:
 
 
 def validate_meeting_code(code: str | None) -> tuple[bool, str | None]:
-    digits = re.sub(r"\D+", "", code or "")
-    if not digits or len(digits) < 4 or len(digits) > 15:
+    digits = (code or "").strip()
+    if not re.fullmatch(r"\d+", digits):
+        return False, None
+    if len(digits) < 4 or len(digits) > 15:
         return False, None
     if len(digits) <= 5:
         return True, MEETING_CODE_TOO_SHORT

@@ -6,6 +6,7 @@ from typing import Any
 
 from skills.base import BaseSkill
 from skills.context import SkillContext
+from skills.meeting_common import snapshot_tencent_meeting
 from tools.desktop.desktop_snapshot import desktop_snapshot
 from tools.desktop.desktop_tools import (
     desktop_activate_window,
@@ -103,14 +104,14 @@ class TencentMeetingProbeSkill(BaseSkill):
     async def run(self, ctx: SkillContext) -> None:
         total = 5
 
-        listed = await self._step(ctx, 1, total, "枚举桌面窗口", "正在查找已打开的腾讯会议窗口", desktop_list_windows())
+        listed = await self._step(ctx, 1, total, "枚举桌面窗口", "正在查找已打开的腾讯会议窗口", asyncio.to_thread(desktop_list_windows))
         if listed.status != "success":
             if await self._fail(ctx, listed, 1):
                 return
 
         window = self._find_meeting_window(listed.data if listed.status == "success" else {})
         if not window:
-            launch = await self._step(ctx, 2, total, "启动腾讯会议", "未发现已打开窗口，正在尝试启动腾讯会议", desktop_launch_app("tencent_meeting"))
+            launch = await self._step(ctx, 2, total, "启动腾讯会议", "未发现已打开窗口，正在尝试启动腾讯会议", asyncio.to_thread(desktop_launch_app, "tencent_meeting"))
             if await self._fail(ctx, launch, 2):
                 return
             wait = await self._wait_for_meeting_window(ctx, 3, total)
@@ -134,12 +135,11 @@ class TencentMeetingProbeSkill(BaseSkill):
             )
 
         handle = window.get("handle")
-        activate = await self._step(ctx, 4, total, "激活腾讯会议窗口", "正在激活腾讯会议窗口", desktop_activate_window(window_handle=handle))
+        activate = await self._step(ctx, 4, total, "激活腾讯会议窗口", "正在激活腾讯会议窗口", asyncio.to_thread(desktop_activate_window, window_handle=handle))
         if await self._fail(ctx, activate, 4):
             return
 
-        snapshot = desktop_snapshot(window_handle=handle, include_screenshot=True, backend="uia")
-        snapshot = await self._step(ctx, 5, total, "腾讯会议 snapshot", "正在获取腾讯会议控件摘要", snapshot)
+        snapshot = await self._step(ctx, 5, total, "腾讯会议 snapshot", "正在获取腾讯会议控件摘要", snapshot_tencent_meeting(handle, include_screenshot=True))
         if await self._fail(ctx, snapshot, 5):
             return
 
@@ -161,7 +161,7 @@ class TencentMeetingProbeSkill(BaseSkill):
 
         candidate_count = desktop.get("candidate_count", 0)
         if candidate_count:
-            message = f"腾讯会议窗口识别完成，发现会议候选控件 {candidate_count} 个；Phase 5 未点击、未输入、未加入会议"
+            message = f"腾讯会议窗口识别完成，发现会议候选控件 {candidate_count} 个；ProbeSkill 只观察，不点击、不输入、不加入会议"
         elif desktop.get("summary", {}).get("cef_like_surface_detected"):
             message = "已识别腾讯会议窗口，但内部按钮疑似由 Qt/CEF/Chromium 渲染，UIA/Win32 未暴露可结构化识别的会议候选控件。"
         else:
@@ -178,10 +178,10 @@ class TencentMeetingProbeSkill(BaseSkill):
         desktop = data.setdefault("desktop", {})
         desktop["meeting_candidates"] = self._meeting_candidates(desktop)
         desktop["candidate_count"] = len(desktop["meeting_candidates"])
-        desktop["phase_boundary"] = "Phase 5 仅识别控件，Phase 6 才会加入、创建或预约腾讯会议"
+        desktop["phase_boundary"] = "Phase 6 已支持加入和创建腾讯会议；预约会议将在后续阶段实现。"
 
         if self._business_controls_not_exposed(desktop) and desktop.get("backend") == "uia":
-            win32_snapshot = desktop_snapshot(window_handle=handle, include_screenshot=True, backend="win32")
+            win32_snapshot = await asyncio.to_thread(desktop_snapshot, window_handle=handle, include_screenshot=True, backend="win32")
             if win32_snapshot.status == "success":
                 data = dict(win32_snapshot.data)
                 desktop = data.setdefault("desktop", {})
@@ -190,7 +190,7 @@ class TencentMeetingProbeSkill(BaseSkill):
                 )
                 desktop["meeting_candidates"] = self._meeting_candidates(desktop)
                 desktop["candidate_count"] = len(desktop["meeting_candidates"])
-                desktop["phase_boundary"] = "Phase 5 仅识别控件，Phase 6 才会加入、创建或预约腾讯会议"
+                desktop["phase_boundary"] = "Phase 6 已支持加入和创建腾讯会议；预约会议将在后续阶段实现。"
                 snapshot = win32_snapshot
 
         desktop["summary"] = self._summary(desktop)
@@ -198,7 +198,7 @@ class TencentMeetingProbeSkill(BaseSkill):
             desktop["warning"] = {
                 "code": "CEF_LIKE_SURFACE_DETECTED" if desktop["summary"].get("cef_like_surface_detected") else "MEETING_CANDIDATES_EMPTY",
                 "detail": CANDIDATE_EMPTY_REASON,
-                "suggestion": "Phase 6 可在人工确认或官方协议能力补齐后继续，不使用 OCR、图像识别或固定坐标绕过",
+                "suggestion": "如需继续操作，请使用：加入腾讯会议，会议码123456；或：创建腾讯会议。",
             }
         return snapshot, data
 
@@ -287,7 +287,7 @@ class TencentMeetingProbeSkill(BaseSkill):
 
         while time.perf_counter() < deadline:
             attempt += 1
-            listed = desktop_list_windows()
+            listed = await asyncio.to_thread(desktop_list_windows)
             if listed.status == "success":
                 window = self._find_meeting_window(listed.data)
                 if window:
@@ -420,6 +420,7 @@ class TencentMeetingProbeSkill(BaseSkill):
         summary = {
             "backend": desktop.get("backend"),
             "snapshot_id": desktop.get("snapshot_id"),
+            "current_page": desktop.get("current_page"),
             "ref_count": desktop.get("ref_count", len(controls)),
             "controls_count": len(controls),
             "controls_truncated": bool(desktop.get("controls_truncated")),
@@ -434,6 +435,9 @@ class TencentMeetingProbeSkill(BaseSkill):
             "cef_like_surface_detected": cef_like and not candidates,
             "class_names": sorted({str(control.get("class_name") or "") for control in controls if control.get("class_name")}),
         }
+        retry = desktop.get("snapshot_retry") or {}
+        if retry:
+            summary.update(retry)
         if not candidates and business_controls_not_exposed:
             summary["candidate_empty_reason"] = CANDIDATE_EMPTY_REASON
         return summary
@@ -524,7 +528,7 @@ class TencentMeetingProbeSkill(BaseSkill):
         if response.get("selected_option") == "cancel":
             await ctx.reporter.send_task_complete("cancelled", "用户已取消腾讯会议窗口探测", observation, total_steps=5)
             return None
-        resumed = await self._step(ctx, 5, total, "人工处理后重新 snapshot", "正在重新获取腾讯会议窗口控件摘要", desktop_snapshot(window_handle=handle, include_screenshot=True, backend="uia"))
+        resumed = await self._step(ctx, 5, total, "人工处理后重新 snapshot", "正在重新获取腾讯会议窗口控件摘要", snapshot_tencent_meeting(handle, include_screenshot=True))
         if await self._fail(ctx, resumed, 5):
             return None
         return resumed

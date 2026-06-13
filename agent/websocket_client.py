@@ -17,6 +17,7 @@ class AgentWebSocketClient:
         self.core = core
         self._websocket: websockets.WebSocketClientProtocol | None = None
         self._send_lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task] = set()
 
     async def run_forever(self) -> None:
         backoff_seconds = 1
@@ -38,6 +39,7 @@ class AgentWebSocketClient:
             except Exception as exc:
                 print(f"[agent] connection lost: {exc}")
             finally:
+                await self._cancel_background_tasks()
                 self._websocket = None
                 self.core.status = "idle"
                 self.core.current_task_id = None
@@ -76,29 +78,25 @@ class AgentWebSocketClient:
                     continue
 
                 if not self.core.reserve_task(task_id):
-                    busy_task = asyncio.create_task(self.core.reject_busy(message, self))
-                    busy_task.add_done_callback(self._log_background_task_result)
+                    self._track_background_task(asyncio.create_task(self.core.reject_busy(message, self)))
                     continue
 
                 start_time_perf = time.perf_counter()
-                task = asyncio.create_task(
-                    self.core.execute_reserved_skill_call(message, self, start_time_perf)
+                self._track_background_task(
+                    asyncio.create_task(self.core.execute_reserved_skill_call(message, self, start_time_perf))
                 )
-                task.add_done_callback(self._log_background_task_result)
             elif message.get("type") == "tool_call":
                 task_id = message.get("task_id")
                 if not task_id:
                     print(f"[agent] tool_call without task_id ignored: {message}")
                     continue
                 if not self.core.reserve_task(task_id):
-                    busy_task = asyncio.create_task(self.core.reject_busy(message, self))
-                    busy_task.add_done_callback(self._log_background_task_result)
+                    self._track_background_task(asyncio.create_task(self.core.reject_busy(message, self)))
                     continue
                 start_time_perf = time.perf_counter()
-                task = asyncio.create_task(
-                    self.core.execute_reserved_tool_call(message, self, start_time_perf)
+                self._track_background_task(
+                    asyncio.create_task(self.core.execute_reserved_tool_call(message, self, start_time_perf))
                 )
-                task.add_done_callback(self._log_background_task_result)
             elif message.get("type") == "human_response":
                 handled = self.core.handle_human_response(message)
                 print(f"[agent] human_response handled={handled} task_id={message.get('task_id')}")
@@ -107,10 +105,24 @@ class AgentWebSocketClient:
 
         raise ConnectionClosed(None, None)
 
+    def _track_background_task(self, task: asyncio.Task) -> None:
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        task.add_done_callback(self._log_background_task_result)
+
+    async def _cancel_background_tasks(self) -> None:
+        if not self._background_tasks:
+            return
+        tasks = list(self._background_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._background_tasks.clear()
+
     def _log_background_task_result(self, task: asyncio.Task) -> None:
         try:
             task.result()
         except asyncio.CancelledError:
-            raise
+            return
         except Exception as exc:
             print(f"[agent] background skill task failed: {exc}")

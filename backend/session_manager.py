@@ -7,6 +7,16 @@ from threading import RLock
 from typing import Any
 
 
+BUSY_TASK_STATUSES = {
+    "DISPATCHING_TO_AGENT",
+    "RUNNING",
+    "WAITING_AGENT_RESULT",
+    "WAITING_HUMAN_CONFIRMATION",
+    "RESUMING",
+    "CANCELLING",
+}
+
+
 class SessionManager:
     """In-memory task store for Phase 1."""
 
@@ -58,6 +68,28 @@ class SessionManager:
     def list_tasks(self) -> list[dict[str, Any]]:
         with self._lock:
             return [deepcopy(task) for task in self._tasks.values()]
+
+    def get_busy_task(self) -> dict[str, Any] | None:
+        with self._lock:
+            busy = [
+                task
+                for task in self._tasks.values()
+                if task.get("status") in BUSY_TASK_STATUSES
+            ]
+            if not busy:
+                return None
+            busy.sort(key=lambda task: int(task.get("updated_at") or 0), reverse=True)
+            return deepcopy(busy[0])
+
+    def list_busy_tasks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            busy = [
+                task
+                for task in self._tasks.values()
+                if task.get("status") in BUSY_TASK_STATUSES
+            ]
+            busy.sort(key=lambda task: int(task.get("updated_at") or 0), reverse=True)
+            return [deepcopy(task) for task in busy]
 
 
 session_manager = SessionManager()
