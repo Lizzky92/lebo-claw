@@ -106,23 +106,11 @@ class MeetingJoinSkill(BaseSkill):
         if await self._handle_human_blockers(ctx, state, snapshot, handle, meeting_data, "AFTER_LOGIN_CHECK", 3):
             return
         if detect_abnormal_meeting_snapshot(snapshot):
-            await self._need_human(
-                ctx,
-                state,
-                snapshot,
-                "SNAPSHOT_ABNORMAL",
-                "已打开腾讯会议，但窗口截图或控件树疑似尚未渲染完成。请在电脑端确认腾讯会议界面已稳定后继续。",
-                "AFTER_CLICK_JOIN_MEETING",
-                meeting_data,
-                3,
-                error={
-                    "code": "SNAPSHOT_ABNORMAL",
-                    "internal_code": "MEETING_SNAPSHOT_THUMBNAIL_TOO_SMALL",
-                    "detail": "腾讯会议 snapshot 重试后仍只有极小截图或单一 Qt 外壳控件",
-                    "suggestion": "请等待腾讯会议界面稳定后点击继续，或取消任务",
-                },
-            )
-            return
+            recovered = await self._try_url_scheme_or_human(ctx, state, snapshot, handle, meeting_code, display_name, meeting_data)
+            if recovered is None:
+                return
+            snapshot = recovered
+            handle = latest_snapshot_window_handle(snapshot, handle)
 
         join_ref = select_interactable_ref_by_keywords(snapshot.data, JOIN_ENTRY_KEYWORDS, preferred_control_types={"Button", "ListItem", "Pane"})
         if not join_ref:
@@ -422,10 +410,48 @@ class MeetingJoinSkill(BaseSkill):
         if response.get("selected_option") == "cancel":
             await ctx.reporter.send_task_complete("cancelled", "用户已取消加入腾讯会议", self._observation(ctx, snapshot, meeting_data, {"code": "USER_CANCELLED", "detail": "用户取消任务", "suggestion": "如需继续请重新发起任务"}), total_steps=step)
             return
-        await self._verify_manual_completion(ctx, state, meeting_data, step)
+        await self._verify_manual_completion(
+            ctx,
+            state,
+            meeting_data,
+            step,
+            known_window_handle=latest_snapshot_window_handle(snapshot),
+        )
 
-    async def _verify_manual_completion(self, ctx: SkillContext, state: "_MeetingSkillState", meeting_data: dict[str, Any], step: int) -> None:
+    async def _verify_manual_completion(
+        self,
+        ctx: SkillContext,
+        state: "_MeetingSkillState",
+        meeting_data: dict[str, Any],
+        step: int,
+        known_window_handle: int | None = None,
+    ) -> None:
         await state.step(step, "验证手动完成结果", "running", "正在验证是否已进入腾讯会议或等候室")
+        if known_window_handle:
+            verify = await state.tool(
+                "verify_meeting_entered",
+                verify_meeting_entered(window_handle=known_window_handle, timeout_ms=7000),
+            )
+            state_name = verify.data.get("meeting_state") or ("TIMEOUT" if verify.status == "timeout" else "UNKNOWN")
+            if state_name in {"JOINED", "WAITING_ROOM", "PRE_MEETING_SETTING"}:
+                await self._complete_manual_verification(ctx, state, verify, meeting_data, step, state_name)
+                return
+            if verify.error and verify.error.get("code") == "WINDOW_HANDLE_INVALID":
+                meeting_data["manual_verify_direct"] = {
+                    "attempted": True,
+                    "window_handle": known_window_handle,
+                    "status": "window_handle_invalid",
+                }
+            else:
+                meeting_data["manual_verify_direct"] = {
+                    "attempted": True,
+                    "window_handle": known_window_handle,
+                    "status": verify.status,
+                    "meeting_state": state_name,
+                }
+            if state_name in {"TIMEOUT", "UNKNOWN"}:
+                meeting_data["manual_verify_reacquire_required"] = True
+                await state.step(step, "验证手动完成结果", "running", "已知窗口未能确认结果，正在重新定位腾讯会议窗口")
         try:
             ready = await state.tool("ensure_tencent_meeting_ready", asyncio.wait_for(ensure_tencent_meeting_ready(timeout_ms=10000), timeout=12))
         except asyncio.TimeoutError:
@@ -441,18 +467,46 @@ class MeetingJoinSkill(BaseSkill):
                 },
             )
         if ready.status != "success":
-            await ctx.reporter.send_task_complete("failed", ready.message, self._observation(ctx, ready, meeting_data, ready.error), total_steps=step)
+            meeting_data["manual_verify_reacquired"] = {
+                "attempted": True,
+                "window_handle": None,
+                "status": ready.status,
+                "error": ready.error,
+            }
+            await state.step(step, "重新定位腾讯会议窗口", "warning", ready.message, snapshot=ready)
+            ready_error = ready.error or {}
+            await self._complete_manual_attestation_unverified(
+                ctx,
+                state,
+                ready,
+                meeting_data,
+                step,
+                ready_error.get("internal_code") or ready_error.get("code") or "REACQUIRE_WINDOW_FAILED",
+                "用户已确认手动完成入会，但 Agent 重新定位腾讯会议窗口失败；任务按用户确认完成但未验证结束。",
+            )
             return
         handle = ready.data.get("window_handle")
         verify = await state.tool("verify_meeting_entered", verify_meeting_entered(window_handle=handle, timeout_ms=5000))
         state_name = verify.data.get("meeting_state") or ("TIMEOUT" if verify.status == "timeout" else "UNKNOWN")
         if state_name in {"JOINED", "WAITING_ROOM", "PRE_MEETING_SETTING"}:
-            meeting_data["current_state"] = state_name
-            meeting_data["entered_meeting"] = state_name in {"JOINED", "WAITING_ROOM"}
-            meeting_data["need_user_action"] = state_name == "PRE_MEETING_SETTING"
-            await state.step(step, "验证手动完成结果", "done", verify.message, snapshot=verify)
-            message = "已验证用户手动完成入会" if state_name in {"JOINED", "WAITING_ROOM"} else "已验证用户进入会前设置页，需要用户继续确认音视频设置"
-            await ctx.reporter.send_task_complete("success", message, self._observation(ctx, verify, meeting_data, None), total_steps=step)
+            await self._complete_manual_verification(ctx, state, verify, meeting_data, step, state_name)
+            return
+        if state_name in {"TIMEOUT", "UNKNOWN"}:
+            meeting_data["manual_verify_reacquired"] = {
+                "attempted": True,
+                "window_handle": handle,
+                "status": verify.status,
+                "meeting_state": state_name,
+            }
+            await self._complete_manual_attestation_unverified(
+                ctx,
+                state,
+                verify,
+                meeting_data,
+                step,
+                "REACQUIRED_VERIFY_TIMEOUT" if state_name == "TIMEOUT" else "REACQUIRED_VERIFY_UNKNOWN",
+                "用户已确认手动完成入会，但 Agent 重新定位腾讯会议窗口后仍未得到明确结构化状态；任务按用户确认完成但未验证结束。",
+            )
             return
         error = {
             "code": "MANUAL_COMPLETION_NOT_VERIFIED",
@@ -466,12 +520,80 @@ class MeetingJoinSkill(BaseSkill):
         await state.step(step, "验证手动完成结果", "failed", "未能验证手动入会成功", snapshot=verify)
         await ctx.reporter.send_task_complete("failed", "未能验证手动入会成功", self._observation(ctx, verify, meeting_data, error), total_steps=step)
 
+    async def _complete_manual_verification(
+        self,
+        ctx: SkillContext,
+        state: "_MeetingSkillState",
+        verify: ToolResult,
+        meeting_data: dict[str, Any],
+        step: int,
+        state_name: str,
+    ) -> None:
+        meeting_data["current_state"] = state_name
+        meeting_data["entered_meeting"] = state_name in {"JOINED", "WAITING_ROOM"}
+        meeting_data["need_user_action"] = state_name == "PRE_MEETING_SETTING"
+        await state.step(step, "验证手动完成结果", "done", verify.message, snapshot=verify)
+        message = "已验证用户手动完成入会" if state_name in {"JOINED", "WAITING_ROOM"} else "已验证用户进入会前设置页，需要用户继续确认音视频设置"
+        await ctx.reporter.send_task_complete("success", message, self._observation(ctx, verify, meeting_data, None), total_steps=step)
+
+    async def _complete_manual_attestation_unverified(
+        self,
+        ctx: SkillContext,
+        state: "_MeetingSkillState",
+        verify: ToolResult,
+        meeting_data: dict[str, Any],
+        step: int,
+        internal_code: str,
+        detail: str,
+    ) -> None:
+        meeting_data["current_state"] = "MANUAL_COMPLETION_USER_CONFIRMED_UNVERIFIED"
+        meeting_data["entered_meeting"] = False
+        meeting_data["need_user_action"] = False
+        meeting_data["user_attested_completion"] = True
+        meeting_data["verification_status"] = "user_confirmed_unverified"
+        await state.step(step, "验证手动完成结果", "done", "用户已确认手动完成，自动验证受桌面控件限制未能完成", snapshot=verify)
+        observation = self._observation(
+            ctx,
+            verify,
+            meeting_data,
+            {
+                "code": "MANUAL_COMPLETION_USER_CONFIRMED_UNVERIFIED",
+                "internal_code": internal_code,
+                "detail": detail,
+                "suggestion": "Phase 6 不使用截图/OCR/坐标继续确认；如需强验证，请使用腾讯会议控件探测或重新发起任务",
+            },
+        )
+        await ctx.reporter.send_task_complete("partial_success", "用户已确认手动完成入会，但 Agent 未能自动验证结果", observation, total_steps=step)
+
     async def _resume_after_human(self, ctx: SkillContext, state: "_MeetingSkillState", snapshot: ToolResult, resume_point: str, meeting_data: dict[str, Any], step: int) -> None:
         meeting_code = str(ctx.params.get("meeting_code") or "").strip()
         display_name = sanitize_display_name(ctx.params.get("display_name"))
         if resume_point == "VERIFY_MANUAL_COMPLETION":
-            await self._verify_manual_completion(ctx, state, meeting_data, step)
+            await self._verify_manual_completion(
+                ctx,
+                state,
+                meeting_data,
+                step,
+                known_window_handle=latest_snapshot_window_handle(snapshot),
+            )
             return
+
+        known_window_handle = latest_snapshot_window_handle(snapshot)
+        if known_window_handle:
+            verify_direct = await state.tool(
+                "verify_meeting_entered",
+                verify_meeting_entered(window_handle=known_window_handle, timeout_ms=5000),
+            )
+            direct_state = verify_direct.data.get("meeting_state") or ("TIMEOUT" if verify_direct.status == "timeout" else "UNKNOWN")
+            if direct_state in {"JOINED", "WAITING_ROOM", "PRE_MEETING_SETTING"}:
+                await self._complete_manual_verification(ctx, state, verify_direct, meeting_data, step, direct_state)
+                return
+            meeting_data["resume_direct_verify"] = {
+                "attempted": True,
+                "window_handle": known_window_handle,
+                "status": verify_direct.status,
+                "meeting_state": direct_state,
+            }
 
         await state.step(step, "继续执行", "running", "已收到人工确认，正在重新定位腾讯会议窗口")
         try:

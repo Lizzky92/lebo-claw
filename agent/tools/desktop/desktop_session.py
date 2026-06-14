@@ -79,7 +79,7 @@ def _safe_bool(wrapper: Any, method_name: str) -> bool:
 
 
 class DesktopSession:
-    def launch_app(self, app_name: str) -> ToolResult:
+    def launch_app(self, app_name: str, *, skip_existing_check: bool = False) -> ToolResult:
         start = time.perf_counter()
         platform_error = _require_windows()
         if platform_error:
@@ -99,14 +99,15 @@ class DesktopSession:
                 duration_ms=_duration_ms(start),
             )
 
-        attached = self._find_existing_app_window(config)
-        if attached:
-            return ToolResult(
-                "success",
-                f"已发现并复用应用窗口：{config['display_name']}",
-                data={"app_name": app_name, "launched": False, "attached_window": attached},
-                duration_ms=_duration_ms(start),
-            )
+        if not skip_existing_check:
+            attached = self._find_existing_app_window(config)
+            if attached:
+                return ToolResult(
+                    "success",
+                    f"已发现并复用应用窗口：{config['display_name']}",
+                    data={"app_name": app_name, "launched": False, "attached_window": attached},
+                    duration_ms=_duration_ms(start),
+                )
 
         executables = resolve_app_executables(app_name)
         last_error = None

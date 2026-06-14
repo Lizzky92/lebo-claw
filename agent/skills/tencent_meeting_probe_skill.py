@@ -6,7 +6,16 @@ from typing import Any
 
 from skills.base import BaseSkill
 from skills.context import SkillContext
-from skills.meeting_common import snapshot_tencent_meeting
+from skills.meeting_common import (
+    DESKTOP_ACTIVATE_WINDOW_TIMEOUT_MS,
+    DESKTOP_LAUNCH_APP_TIMEOUT_MS,
+    DESKTOP_LIST_WINDOWS_TIMEOUT_MS,
+    DESKTOP_SNAPSHOT_TIMEOUT_MS,
+    DESKTOP_WAIT_WINDOW_POLL_TIMEOUT_MS,
+    find_meeting_window,
+    run_desktop_tool_with_timeout,
+    snapshot_tencent_meeting,
+)
 from tools.desktop.desktop_snapshot import desktop_snapshot
 from tools.desktop.desktop_tools import (
     desktop_activate_window,
@@ -81,6 +90,8 @@ MEETING_CANDIDATE_PATTERNS = {
 }
 
 HUMAN_CONFIRMATION_TIMEOUT_MS = 120000
+PROBE_WAIT_WINDOW_TIMEOUT_MS = 8000
+PROBE_TOTAL_TIMEOUT_MS = 20000
 WINDOW_CHROME_NAME_TOKENS = (
     "最小化",
     "最大化",
@@ -102,16 +113,75 @@ class TencentMeetingProbeSkill(BaseSkill):
     name = "TencentMeetingProbeSkill"
 
     async def run(self, ctx: SkillContext) -> None:
+        try:
+            await asyncio.wait_for(self._run_probe(ctx), timeout=PROBE_TOTAL_TIMEOUT_MS / 1000)
+        except asyncio.TimeoutError:
+            error = {
+                "code": "TIMEOUT",
+                "internal_code": "TENCENT_MEETING_PROBE_TOTAL_TIMEOUT",
+                "detail": f"TencentMeetingProbeSkill exceeded {PROBE_TOTAL_TIMEOUT_MS}ms local Phase 6 budget",
+                "suggestion": "请确认腾讯会议和 Windows UIAutomation 当前状态；不要继续自动重试，应展示最后状态并允许用户重新发起",
+            }
+            observation = ctx.reporter.build_observation(
+                data={
+                    "desktop": {
+                        "probe_timeout_ms": PROBE_TOTAL_TIMEOUT_MS,
+                        "automation_policy": "phase6_deterministic_skill_no_local_planner",
+                    }
+                },
+                error=error,
+            )
+            observation["level"] = "full"
+            await ctx.reporter.send_task_complete(
+                status="failed",
+                message="腾讯会议窗口探测超过 Phase 6 局部预算，已停止自动执行",
+                final_observation=observation,
+                total_steps=5,
+            )
+
+    async def _run_probe(self, ctx: SkillContext) -> None:
         total = 5
 
-        listed = await self._step(ctx, 1, total, "枚举桌面窗口", "正在查找已打开的腾讯会议窗口", asyncio.to_thread(desktop_list_windows))
+        listed = await self._step(
+            ctx,
+            1,
+            total,
+            "枚举桌面窗口",
+            "正在查找已打开的腾讯会议窗口",
+            run_desktop_tool_with_timeout(
+                "desktop_list_windows",
+                desktop_list_windows,
+                timeout_ms=DESKTOP_LIST_WINDOWS_TIMEOUT_MS,
+                timeout_internal_code="DESKTOP_LIST_WINDOWS_TIMEOUT",
+                timeout_message="枚举桌面窗口超时",
+                timeout_detail="TencentMeetingProbeSkill Step 1 desktop_list_windows 超过局部预算",
+                timeout_suggestion="请确认 Windows 桌面会话可交互；ProbeSkill 不继续等待 90 秒",
+            ),
+        )
         if listed.status != "success":
             if await self._fail(ctx, listed, 1):
                 return
 
         window = self._find_meeting_window(listed.data if listed.status == "success" else {})
         if not window:
-            launch = await self._step(ctx, 2, total, "启动腾讯会议", "未发现已打开窗口，正在尝试启动腾讯会议", asyncio.to_thread(desktop_launch_app, "tencent_meeting"))
+            launch = await self._step(
+                ctx,
+                2,
+                total,
+                "启动腾讯会议",
+                "未发现已打开窗口，正在尝试启动腾讯会议",
+                run_desktop_tool_with_timeout(
+                    "desktop_launch_app",
+                    desktop_launch_app,
+                    "tencent_meeting",
+                    timeout_ms=DESKTOP_LAUNCH_APP_TIMEOUT_MS,
+                    timeout_internal_code="TENCENT_MEETING_LAUNCH_TIMEOUT",
+                    timeout_message="启动腾讯会议超时",
+                    timeout_detail="TencentMeetingProbeSkill Step 2 desktop_launch_app 超过局部预算",
+                    timeout_suggestion="请确认腾讯会议已安装且可从当前 Windows 用户会话启动",
+                    skip_existing_check=True,
+                ),
+            )
             if await self._fail(ctx, launch, 2):
                 return
             wait = await self._wait_for_meeting_window(ctx, 3, total)
@@ -135,7 +205,23 @@ class TencentMeetingProbeSkill(BaseSkill):
             )
 
         handle = window.get("handle")
-        activate = await self._step(ctx, 4, total, "激活腾讯会议窗口", "正在激活腾讯会议窗口", asyncio.to_thread(desktop_activate_window, window_handle=handle))
+        activate = await self._step(
+            ctx,
+            4,
+            total,
+            "激活腾讯会议窗口",
+            "正在激活腾讯会议窗口",
+            run_desktop_tool_with_timeout(
+                "desktop_activate_window",
+                desktop_activate_window,
+                timeout_ms=DESKTOP_ACTIVATE_WINDOW_TIMEOUT_MS,
+                timeout_internal_code="TENCENT_MEETING_ACTIVATE_TIMEOUT",
+                timeout_message="激活腾讯会议窗口超时",
+                timeout_detail="TencentMeetingProbeSkill Step 4 desktop_activate_window 超过局部预算",
+                timeout_suggestion="请确认腾讯会议窗口没有被系统权限或弹窗阻挡",
+                window_handle=handle,
+            ),
+        )
         if await self._fail(ctx, activate, 4):
             return
 
@@ -181,7 +267,18 @@ class TencentMeetingProbeSkill(BaseSkill):
         desktop["phase_boundary"] = "Phase 6 已支持加入和创建腾讯会议；预约会议将在后续阶段实现。"
 
         if self._business_controls_not_exposed(desktop) and desktop.get("backend") == "uia":
-            win32_snapshot = await asyncio.to_thread(desktop_snapshot, window_handle=handle, include_screenshot=True, backend="win32")
+            win32_snapshot = await run_desktop_tool_with_timeout(
+                "desktop_snapshot_win32",
+                desktop_snapshot,
+                timeout_ms=DESKTOP_SNAPSHOT_TIMEOUT_MS,
+                timeout_internal_code="TENCENT_MEETING_WIN32_SNAPSHOT_TIMEOUT",
+                timeout_message="腾讯会议 Win32 snapshot 超时",
+                timeout_detail="ProbeSkill UIA 未暴露业务控件后，Win32 fallback snapshot 超过局部预算",
+                timeout_suggestion="请进入人工确认；Phase 6 不使用截图/OCR/坐标作为主流程定位",
+                window_handle=handle,
+                include_screenshot=True,
+                backend="win32",
+            )
             if win32_snapshot.status == "success":
                 data = dict(win32_snapshot.data)
                 desktop = data.setdefault("desktop", {})
@@ -269,7 +366,7 @@ class TencentMeetingProbeSkill(BaseSkill):
         }
 
     async def _wait_for_meeting_window(self, ctx: SkillContext, index: int, total: int) -> ToolResult:
-        timeout_ms = 15000
+        timeout_ms = PROBE_WAIT_WINDOW_TIMEOUT_MS
         interval_ms = 500
         start = time.perf_counter()
         deadline = start + timeout_ms / 1000
@@ -287,7 +384,15 @@ class TencentMeetingProbeSkill(BaseSkill):
 
         while time.perf_counter() < deadline:
             attempt += 1
-            listed = await asyncio.to_thread(desktop_list_windows)
+            listed = await run_desktop_tool_with_timeout(
+                "desktop_list_windows",
+                desktop_list_windows,
+                timeout_ms=DESKTOP_WAIT_WINDOW_POLL_TIMEOUT_MS,
+                timeout_internal_code="DESKTOP_LIST_WINDOWS_TIMEOUT",
+                timeout_message="等待腾讯会议窗口时枚举桌面窗口超时",
+                timeout_detail="ProbeSkill 等待窗口期间 desktop_list_windows 单次轮询超过局部预算",
+                timeout_suggestion="请确认 Windows UIAutomation 可用；ProbeSkill 不继续等待 90 秒",
+            )
             if listed.status == "success":
                 window = self._find_meeting_window(listed.data)
                 if window:
@@ -315,6 +420,17 @@ class TencentMeetingProbeSkill(BaseSkill):
                         detail={"attempt": attempt, "matched_keyword": matched_keyword, "checked_keywords": keywords},
                     )
                     return result
+            else:
+                listed.duration_ms = int((time.perf_counter() - start) * 1000)
+                await ctx.reporter.send_step_update(
+                    step_index=index,
+                    step_name="等待腾讯会议窗口",
+                    status="failed",
+                    message=listed.message,
+                    progress={"current_step": index, "estimated_total_steps": total, "percentage": int(index / total * 100)},
+                    detail={"attempt": attempt, "checked_keywords": keywords, "error": listed.error},
+                )
+                return listed
             # Keep polling cooperative so the Agent heartbeat and mobile WebSocket can continue while this async Skill waits.
             await asyncio.sleep(interval_ms / 1000)
 
@@ -342,12 +458,7 @@ class TencentMeetingProbeSkill(BaseSkill):
         return result
 
     def _find_meeting_window(self, data: dict[str, Any]) -> dict[str, Any] | None:
-        for window in data.get("windows") or []:
-            title = str(window.get("title") or "")
-            title_lower = title.lower()
-            if any(keyword.lower() in title_lower for keyword in TENCENT_MEETING_WINDOW_TITLE_KEYWORDS):
-                return window
-        return None
+        return find_meeting_window(data)
 
     def _matched_window_keyword(self, window: dict[str, Any]) -> str | None:
         title = str(window.get("title") or "")

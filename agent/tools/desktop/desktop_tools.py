@@ -20,10 +20,10 @@ def _duration_ms(start: float) -> int:
     return int((time.perf_counter() - start) * 1000)
 
 
-def desktop_launch_app(app_name: str) -> ToolResult:
+def desktop_launch_app(app_name: str, *, skip_existing_check: bool = False) -> ToolResult:
     if not get_allowed_app(app_name):
         return ToolResult("failed", "应用不在桌面白名单中", error=app_not_allowed_error(app_name))
-    return desktop_session.launch_app(app_name)
+    return desktop_session.launch_app(app_name, skip_existing_check=skip_existing_check)
 
 
 def desktop_list_windows(backend: str = "uia") -> ToolResult:

@@ -424,12 +424,15 @@ function connectMobileSocket() {
       const data = observation.data || {};
       const errorCode = observation.error?.code;
       const internalCode = observation.error?.internal_code;
+      const isPartialSuccess = message.status === 'partial_success';
       if (data.status_reason === 'executing_current_skill') {
         statusBox.textContent = 'Agent 正在响应本次状态查询';
+      } else if (errorCode === 'MANUAL_COMPLETION_USER_CONFIRMED_UNVERIFIED') {
+        statusBox.textContent = '用户已确认完成，但系统未自动验证';
       } else {
-        statusBox.textContent = message.status === 'success' ? '任务完成' : '任务失败';
+        statusBox.textContent = message.status === 'success' ? '任务完成' : (isPartialSuccess ? '任务部分完成' : '任务失败');
       }
-      appendTimeline(message.message, message.status === 'success' ? 'success' : 'failed', {
+      appendTimeline(message.message, message.status === 'success' ? 'success' : ((isPartialSuccess || errorCode === 'MANUAL_COMPLETION_USER_CONFIRMED_UNVERIFIED') ? 'warning' : 'failed'), {
         skill_name: message.skill_name,
         status: message.status,
         timestamp: observation.timestamp,

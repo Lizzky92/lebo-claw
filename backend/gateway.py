@@ -230,6 +230,8 @@ async def handle_agent_message(message: dict[str, Any]) -> None:
             gateway_state.current_task_id = None
         if message.get("status") == "success":
             status = "COMPLETED"
+        elif message.get("status") == "partial_success":
+            status = "PARTIAL_SUCCESS"
         elif message.get("status") == "cancelled":
             status = "CANCELLED"
         else:

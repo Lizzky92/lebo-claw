@@ -4,7 +4,7 @@ import asyncio
 import os
 import re
 import time
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from tools.tool_result import ToolResult
 
@@ -12,6 +12,9 @@ from tools.tool_result import ToolResult
 ALLOWED_MEETING_SCHEMES = ("wemeet://", "wemeetapp://")
 ALLOWED_MEETING_SCHEME_NAMES = ("wemeet", "wemeetapp")
 SAFE_ACTIONS = {"join", "quick"}
+URL_SCHEME_PROBE_TIMEOUT_MS = 2000
+URL_SCHEME_START_TIMEOUT_MS = 3000
+MASKED_MEETING_CODE_RE = re.compile(r"^<(?:masked|meeting_code(?::\d+ digits)?)>$", re.IGNORECASE)
 
 
 def sanitize_display_name(name: str | None) -> str | None:
@@ -60,6 +63,23 @@ def infer_meeting_url_action(url: str) -> str | None:
 
 def mask_meeting_url(url: str) -> str:
     return re.sub(r"meeting_code=\d+", "meeting_code=<masked>", url or "")
+
+
+def meeting_url_diagnostics(url: str) -> dict[str, object]:
+    query = urlparse(url or "").query
+    values = parse_qs(query, keep_blank_values=True).get("meeting_code") or []
+    code = str(values[0]).strip() if values else ""
+    is_digit = bool(re.fullmatch(r"\d+", code))
+    is_placeholder = bool(MASKED_MEETING_CODE_RE.fullmatch(code))
+    sanitized_for_log = mask_meeting_url(url) != (url or "")
+    return {
+        "scheme_code_present": bool(code),
+        "scheme_code_len": len(code) if is_digit else 0,
+        "scheme_code_is_digit": is_digit,
+        "scheme_code_is_placeholder": is_placeholder,
+        "scheme_url_was_sanitized_for_log": sanitized_for_log,
+        "actual_scheme_sanitized_for_log": sanitized_for_log,
+    }
 
 
 def is_safe_meeting_url(url: str) -> bool:
@@ -113,11 +133,19 @@ def is_meeting_url_scheme_available() -> bool:
 
 async def launch_meeting_url_scheme(url: str) -> ToolResult:
     start = time.perf_counter()
+    try:
+        registered_schemes = await asyncio.wait_for(
+            asyncio.to_thread(get_registered_meeting_schemes),
+            timeout=URL_SCHEME_PROBE_TIMEOUT_MS / 1000,
+        )
+    except asyncio.TimeoutError:
+        registered_schemes = []
     url_scheme = {
         "attempted": True,
         "action": infer_meeting_url_action(url),
         "scheme_used": mask_meeting_url(url),
-        "registered_schemes": await asyncio.to_thread(get_registered_meeting_schemes),
+        **meeting_url_diagnostics(url),
+        "registered_schemes": registered_schemes,
         "launched": False,
         "before_snapshot_id": None,
         "after_snapshot_id": None,
@@ -141,8 +169,45 @@ async def launch_meeting_url_scheme(url: str) -> ToolResult:
             },
             duration_ms=int((time.perf_counter() - start) * 1000),
         )
+    if url_scheme["action"] == "join" and (
+        url_scheme["scheme_code_is_placeholder"]
+        or not url_scheme["scheme_code_is_digit"]
+        or not 4 <= int(url_scheme["scheme_code_len"]) <= 15
+    ):
+        url_scheme["error_code"] = "URL_SCHEME_INVALID_MEETING_CODE"
+        return ToolResult(
+            "failed",
+            "URL Scheme 会议码无效，已禁止自动唤起",
+            data={"url_scheme": url_scheme},
+            error={
+                "code": "URL_SCHEME_INVALID_MEETING_CODE",
+                "internal_code": "URL_SCHEME_MEETING_CODE_NOT_REAL_DIGITS",
+                "detail": "join URL Scheme 必须携带 4-15 位真实数字会议码，禁止使用脱敏占位符或非数字值",
+                "suggestion": "请检查调度链路，确保脱敏只发生在日志/展示层；必要时进入人工确认",
+            },
+            duration_ms=int((time.perf_counter() - start) * 1000),
+        )
     scheme = scheme_from_url(url)
-    if not await asyncio.to_thread(probe_url_scheme_registered, scheme):
+    try:
+        scheme_registered = await asyncio.wait_for(
+            asyncio.to_thread(probe_url_scheme_registered, scheme),
+            timeout=URL_SCHEME_PROBE_TIMEOUT_MS / 1000,
+        )
+    except asyncio.TimeoutError:
+        url_scheme["error_code"] = "URL_SCHEME_PROBE_TIMEOUT"
+        return ToolResult(
+            "timeout",
+            "Tencent Meeting URL Scheme 注册探测超时",
+            data={"url_scheme": url_scheme},
+            error={
+                "code": "TIMEOUT",
+                "internal_code": "URL_SCHEME_PROBE_TIMEOUT",
+                "detail": f"读取 HKCR\\{scheme}\\shell\\open\\command 超过 {URL_SCHEME_PROBE_TIMEOUT_MS}ms",
+                "suggestion": "请进入 human_confirmation_required，由用户在电脑端处理",
+            },
+            duration_ms=int((time.perf_counter() - start) * 1000),
+        )
+    if not scheme_registered:
         url_scheme["error_code"] = "URL_SCHEME_NOT_REGISTERED"
         return ToolResult(
             "failed",
@@ -157,12 +222,29 @@ async def launch_meeting_url_scheme(url: str) -> ToolResult:
             duration_ms=int((time.perf_counter() - start) * 1000),
         )
     try:
-        await asyncio.to_thread(os.startfile, url)  # type: ignore[attr-defined]
+        await asyncio.wait_for(
+            asyncio.to_thread(os.startfile, url),  # type: ignore[attr-defined]
+            timeout=URL_SCHEME_START_TIMEOUT_MS / 1000,
+        )
         url_scheme["launched"] = True
         return ToolResult(
             "success",
             "已尝试通过 Tencent Meeting URL Scheme 唤起应用",
             data={"url_scheme": url_scheme},
+            duration_ms=int((time.perf_counter() - start) * 1000),
+        )
+    except asyncio.TimeoutError:
+        url_scheme["error_code"] = "URL_SCHEME_TIMEOUT"
+        return ToolResult(
+            "timeout",
+            "Tencent Meeting URL Scheme 启动超时",
+            data={"url_scheme": url_scheme},
+            error={
+                "code": "TIMEOUT",
+                "internal_code": "URL_SCHEME_LAUNCH_TIMEOUT",
+                "detail": f"os.startfile 超过 {URL_SCHEME_START_TIMEOUT_MS}ms",
+                "suggestion": "请进入 human_confirmation_required，由用户在电脑端处理",
+            },
             duration_ms=int((time.perf_counter() - start) * 1000),
         )
     except Exception as exc:

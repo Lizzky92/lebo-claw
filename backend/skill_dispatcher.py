@@ -194,7 +194,7 @@ def build_skill_call(task_id: str, user_input: str) -> dict:
         "skill_name": skill_name,
         "params": params,
         "observation_level": "full" if skill_name in {"DesktopOpenAppSkill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill", "Meeting_Join_Skill", "Meeting_Create_Quick_Skill"} else "light",
-        "timeout_ms": 360000 if skill_name in {"Meeting_Join_Skill", "Meeting_Create_Quick_Skill"} else (90000 if skill_name in {"Movie_Play_Skill", "DesktopSmokeTestSkill", "TencentMeetingProbeSkill"} else 60000),
+        "timeout_ms": 360000 if skill_name in {"Meeting_Join_Skill", "Meeting_Create_Quick_Skill"} else (25000 if skill_name == "TencentMeetingProbeSkill" else (90000 if skill_name in {"Movie_Play_Skill", "DesktopSmokeTestSkill"} else 60000)),
     }
 
 

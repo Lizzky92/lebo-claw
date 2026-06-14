@@ -30,6 +30,7 @@ PASSWORD_REQUIRED_KEYWORDS = ["会议密码", "请输入密码", "Password"]
 LOGIN_REQUIRED_KEYWORDS = ["登录", "扫码登录", "微信登录", "手机号登录", "Login", "Sign in", "QR Code", "Scan"]
 PERMISSION_REQUIRED_KEYWORDS = ["权限", "麦克风权限", "摄像头权限", "Permission", "Microphone", "Camera"]
 PRE_MEETING_SETTING_KEYWORDS = ["入会开启麦克风", "入会开启摄像头", "音频", "视频", "麦克风", "摄像头", "Join Audio", "Microphone", "Camera"]
+VERIFY_SNAPSHOT_TIMEOUT_MS = 5000
 
 
 async def verify_window_exists(title_contains: str, timeout_ms: int = 5000) -> ToolResult:
@@ -87,13 +88,22 @@ async def verify_meeting_entered(
     deadline = start + min(max(timeout_ms, 1000), 30000) / 1000
     last_snapshot = None
     last_state = "UNKNOWN"
+    last_snapshot_timeout = False
     while time.perf_counter() < deadline:
-        snapshot = await asyncio.to_thread(
-            desktop_snapshot,
-            window_title=window_title,
-            window_handle=window_handle,
-            include_screenshot=True,
-        )
+        try:
+            snapshot = await asyncio.wait_for(
+                asyncio.to_thread(
+                    desktop_snapshot,
+                    window_title=window_title,
+                    window_handle=window_handle,
+                    include_screenshot=False,
+                ),
+                timeout=VERIFY_SNAPSHOT_TIMEOUT_MS / 1000,
+            )
+        except asyncio.TimeoutError:
+            last_snapshot_timeout = True
+            await asyncio.sleep(0.5)
+            continue
         if snapshot.status == "success":
             last_snapshot = snapshot
             state = _classify_meeting_state(snapshot.data)
@@ -105,6 +115,29 @@ async def verify_meeting_entered(
     if last_snapshot:
         if last_state == "UNKNOWN":
             return _meeting_state_result("UNKNOWN", last_snapshot, int((time.perf_counter() - start) * 1000))
+    if last_snapshot_timeout:
+        return ToolResult(
+            "timeout",
+            "验证腾讯会议状态时 desktop_snapshot 超时",
+            data={
+                "meeting_state": "TIMEOUT",
+                "timeout_ms": timeout_ms,
+                "desktop_tool_runtime": {
+                    "tool_name": "desktop_snapshot",
+                    "timeout_ms": VERIFY_SNAPSHOT_TIMEOUT_MS,
+                    "timed_out": True,
+                    "background_thread_may_continue": True,
+                    "automation_policy": "phase6_deterministic_skill_no_local_planner",
+                },
+            },
+            error={
+                "code": "TIMEOUT",
+                "internal_code": "VERIFY_MEETING_SNAPSHOT_TIMEOUT",
+                "detail": f"verify_meeting_entered 中 desktop_snapshot 单次超过 {VERIFY_SNAPSHOT_TIMEOUT_MS}ms",
+                "suggestion": "请请求用户确认电脑端当前状态；不要继续无限重试",
+            },
+            duration_ms=int((time.perf_counter() - start) * 1000),
+        )
     return ToolResult(
         "timeout",
         "验证腾讯会议状态超时",

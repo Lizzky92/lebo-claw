@@ -32,6 +32,7 @@ from skills.meeting_common import (
     detect_current_meeting_page,
     detect_pre_meeting_settings,
     detect_url_scheme_protocol_dialog,
+    find_meeting_window,
     mask_meeting_code,
     sanitize_display_name,
     select_display_name_input_ref,
@@ -210,11 +211,87 @@ class Phase6StaticTests(unittest.TestCase):
         self.assertEqual(result.error["code"], "URL_SCHEME_NOT_REGISTERED")
         self.assertFalse(result.data["url_scheme"]["launched"])
 
+    def test_url_scheme_launch_executes_real_code_but_reports_masked(self) -> None:
+        import asyncio
+
+        launched_urls: list[str] = []
+
+        def fake_startfile(url: str) -> None:
+            launched_urls.append(url)
+
+        url = "wemeet://page/meeting/join?meeting_code=123456"
+        with patch.object(desktop_url_scheme, "get_registered_meeting_schemes", return_value=["wemeet"]):
+            with patch.object(desktop_url_scheme, "probe_url_scheme_registered", return_value=True):
+                with patch.object(desktop_url_scheme.os, "startfile", side_effect=fake_startfile, create=True):
+                    result = asyncio.run(launch_meeting_url_scheme(url))
+
+        self.assertEqual(result.status, "success")
+        self.assertEqual(launched_urls, [url])
+        self.assertEqual(result.data["url_scheme"]["scheme_used"], "wemeet://page/meeting/join?meeting_code=<masked>")
+        self.assertNotIn("123456", result.data["url_scheme"]["scheme_used"])
+        self.assertEqual(result.data["url_scheme"]["scheme_code_len"], 6)
+        self.assertTrue(result.data["url_scheme"]["scheme_code_is_digit"])
+        self.assertFalse(result.data["url_scheme"]["scheme_code_is_placeholder"])
+        self.assertTrue(result.data["url_scheme"]["scheme_url_was_sanitized_for_log"])
+        self.assertTrue(result.data["url_scheme"]["actual_scheme_sanitized_for_log"])
+
+    def test_url_scheme_rejects_sanitized_meeting_code_placeholder(self) -> None:
+        import asyncio
+
+        launched_urls: list[str] = []
+
+        def fake_startfile(url: str) -> None:
+            launched_urls.append(url)
+
+        url = "wemeet://page/meeting/join?meeting_code=%3Cmeeting_code%3A6+digits%3E"
+        with patch.object(desktop_url_scheme, "get_registered_meeting_schemes", return_value=["wemeet"]):
+            with patch.object(desktop_url_scheme, "probe_url_scheme_registered", return_value=True):
+                with patch.object(desktop_url_scheme.os, "startfile", side_effect=fake_startfile, create=True):
+                    result = asyncio.run(launch_meeting_url_scheme(url))
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.error["code"], "URL_SCHEME_INVALID_MEETING_CODE")
+        self.assertEqual(result.error["internal_code"], "URL_SCHEME_MEETING_CODE_NOT_REAL_DIGITS")
+        self.assertEqual(launched_urls, [])
+        self.assertFalse(result.data["url_scheme"]["launched"])
+        self.assertEqual(result.data["url_scheme"]["scheme_code_len"], 0)
+        self.assertFalse(result.data["url_scheme"]["scheme_code_is_digit"])
+        self.assertTrue(result.data["url_scheme"]["scheme_code_is_placeholder"])
+
     def test_windows_protocol_dialog_detection(self) -> None:
         snapshot_data = {"desktop": {"controls": [_control("d12", "需要使用新应用以打开此 wemeetapp 链接", "Text"), _control("d13", "在 Microsoft Store 中查找应用", "Button")]}}
         error = detect_url_scheme_protocol_dialog(snapshot_data)
         self.assertIsNotNone(error)
         self.assertEqual(error["code"], "URL_SCHEME_NOT_REGISTERED")
+
+    def test_meeting_window_selection_prefers_real_sized_window(self) -> None:
+        selected = find_meeting_window(
+            {
+                "windows": [
+                    {
+                        "title": "腾讯会议",
+                        "handle": 11,
+                        "visible": True,
+                        "enabled": True,
+                        "class_name": "BaseDialog",
+                        "bounding_box": {"x": 0, "y": 0, "w": 0, "h": 0},
+                    },
+                    {
+                        "title": "腾讯会议",
+                        "handle": 22,
+                        "visible": True,
+                        "enabled": True,
+                        "class_name": "QtWindow",
+                        "bounding_box": {"x": 100, "y": 100, "w": 960, "h": 720},
+                    },
+                ]
+            }
+        )
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected["handle"], 22)
+        self.assertGreater(selected["selection"]["score"], 0)
+        fallback = find_meeting_window({"windows": [selected]}, exclude_window_handles={22})
+        self.assertIsNone(fallback)
 
     def test_session_manager_busy_task_guard(self) -> None:
         manager = SessionManager()
@@ -281,6 +358,25 @@ class Phase6StaticTests(unittest.TestCase):
         self.assertIn("VERIFY_MANUAL_COMPLETION", join_text)
         self.assertIn("_manual_completion_required", join_text)
         self.assertIn("_verify_manual_completion", join_text)
+        self.assertIn("if detect_abnormal_meeting_snapshot(snapshot):", join_text)
+        self.assertIn("recovered = await self._try_url_scheme_or_human(ctx, state, snapshot, handle, meeting_code, display_name, meeting_data)", join_text)
+        self.assertNotIn('"SNAPSHOT_ABNORMAL",\n                "已打开腾讯会议，但窗口截图或控件树疑似尚未渲染完成，且没有暴露可安全操作的业务控件', join_text)
+        self.assertIn("known_window_handle=latest_snapshot_window_handle(snapshot)", join_text)
+        self.assertIn("verify_meeting_entered(window_handle=known_window_handle, timeout_ms=7000)", join_text)
+        self.assertIn('"verify_meeting_entered",\n                verify_meeting_entered(window_handle=known_window_handle, timeout_ms=5000)', join_text)
+        self.assertIn('state_name in {"TIMEOUT", "UNKNOWN"}', join_text)
+        self.assertIn("manual_verify_reacquire_required", join_text)
+        self.assertIn("已知窗口未能确认结果，正在重新定位腾讯会议窗口", join_text)
+        self.assertIn("manual_verify_reacquired", join_text)
+        self.assertIn("REACQUIRED_VERIFY_TIMEOUT", join_text)
+        self.assertIn("REACQUIRE_WINDOW_FAILED", join_text)
+        self.assertIn("Agent 重新定位腾讯会议窗口失败；任务按用户确认完成但未验证结束", join_text)
+        self.assertIn("_complete_manual_attestation_unverified", join_text)
+        self.assertIn("MANUAL_COMPLETION_USER_CONFIRMED_UNVERIFIED", join_text)
+        self.assertIn("重新定位腾讯会议窗口后仍未得到明确结构化状态", join_text)
+        self.assertIn('meeting_data["entered_meeting"] = False', join_text)
+        self.assertIn('meeting_data["user_attested_completion"] = True', join_text)
+        self.assertIn('send_task_complete("partial_success", "用户已确认手动完成入会，但 Agent 未能自动验证结果"', join_text)
 
     def test_phase6_manual_completion_event_is_supported(self) -> None:
         common_text = (AGENT_DIR / "skills" / "meeting_common.py").read_text(encoding="utf-8")
@@ -291,6 +387,10 @@ class Phase6StaticTests(unittest.TestCase):
         self.assertIn("manual_completion_required", frontend_text)
         self.assertIn("我已手动完成，验证结果", common_text)
         self.assertIn("当前界面超出 Phase 6 可控 Skill 边界", frontend_text)
+        self.assertIn("用户已确认完成，但系统未自动验证", frontend_text)
+        self.assertIn("MANUAL_COMPLETION_USER_CONFIRMED_UNVERIFIED", frontend_text)
+        self.assertIn("message.status === 'partial_success'", frontend_text)
+        self.assertIn('status = "PARTIAL_SUCCESS"', gateway_text)
 
     def test_desktop_snapshot_rejects_invalid_window_shell(self) -> None:
         snapshot_text = (AGENT_DIR / "tools" / "desktop" / "desktop_snapshot.py").read_text(encoding="utf-8")
@@ -335,6 +435,29 @@ class Phase6StaticTests(unittest.TestCase):
         self.assertIsNone(summary["first_ref_count"])
         self.assertIsNone(summary["second_ref_count"])
         self.assertFalse(summary["used_retry_snapshot"])
+
+    def test_meeting_loading_page_is_not_treated_as_home(self) -> None:
+        desktop = {
+            "backend": "uia",
+            "snapshot_id": "dsnap-loading",
+            "ref_count": 1,
+            "controls": [
+                _control(
+                    "d-loading",
+                    "腾讯会议",
+                    "Dialog",
+                    auto_id="QApplication.wemeet://page/loading",
+                    interactable=False,
+                    class_name="BaseDialog",
+                    bounding_box={"x": 0, "y": 0, "w": 0, "h": 0},
+                )
+            ],
+            "meeting_candidates": [],
+        }
+        self.assertEqual(detect_current_meeting_page(desktop), "loading")
+        summary = build_summary({**desktop, "current_page": detect_current_meeting_page(desktop)})
+        self.assertEqual(summary["current_page"], "loading")
+        self.assertTrue(summary["business_controls_not_exposed"])
 
     def test_meeting_snapshot_retry_summary_is_preserved(self) -> None:
         summary = build_summary(
@@ -420,6 +543,48 @@ class Phase6StaticTests(unittest.TestCase):
     def test_meeting_common_does_not_block_event_loop_with_time_sleep(self) -> None:
         text = _strip_comments((AGENT_DIR / "skills" / "meeting_common.py").read_text(encoding="utf-8"))
         self.assertNotIn("time.sleep(", text)
+
+    def test_phase6_desktop_tools_have_local_timeout_guards(self) -> None:
+        common_text = (AGENT_DIR / "skills" / "meeting_common.py").read_text(encoding="utf-8")
+        probe_text = (AGENT_DIR / "skills" / "tencent_meeting_probe_skill.py").read_text(encoding="utf-8")
+        dispatcher_payload = build_skill_call("task-test", "打开腾讯会议")
+
+        self.assertIn("run_desktop_tool_with_timeout", common_text)
+        self.assertIn("PHASE6_AUTOMATION_POLICY", common_text)
+        self.assertIn("DESKTOP_LIST_WINDOWS_TIMEOUT_MS = 3000", common_text)
+        self.assertIn("DESKTOP_LAUNCH_APP_TIMEOUT_MS = 5000", common_text)
+        self.assertIn("DESKTOP_SNAPSHOT_TIMEOUT_MS = 5000", common_text)
+        self.assertIn("background_thread_may_continue", common_text)
+        self.assertIn("TENCENT_MEETING_LAUNCH_TIMEOUT", common_text)
+        self.assertIn("list_desktop_windows_with_backend_fallback", common_text)
+        self.assertIn("desktop_list_windows_win32", common_text)
+        self.assertIn('"from": "uia"', common_text)
+        self.assertIn('"to": fallback_backend', common_text)
+        self.assertIn("snapshot = retry", common_text)
+        self.assertIn("skip_existing_check=True", common_text)
+        self.assertNotIn("listed = desktop_list_windows()", common_text)
+        self.assertNotIn("launch = desktop_launch_app(\"tencent_meeting\")", common_text)
+        self.assertNotIn("activated = desktop_activate_window(", common_text)
+
+        self.assertIn("PROBE_WAIT_WINDOW_TIMEOUT_MS = 8000", probe_text)
+        self.assertIn("PROBE_TOTAL_TIMEOUT_MS = 20000", probe_text)
+        self.assertIn("ProbeSkill 不继续等待 90 秒", probe_text)
+        self.assertEqual(dispatcher_payload["skill_name"], "TencentMeetingProbeSkill")
+        self.assertEqual(dispatcher_payload["timeout_ms"], 25000)
+
+    def test_phase6_url_scheme_and_verify_paths_have_timeout_guards(self) -> None:
+        verify_text = (AGENT_DIR / "tools" / "desktop" / "desktop_verify.py").read_text(encoding="utf-8")
+        url_scheme_text = (AGENT_DIR / "tools" / "desktop" / "desktop_url_scheme.py").read_text(encoding="utf-8")
+
+        self.assertIn("VERIFY_SNAPSHOT_TIMEOUT_MS = 5000", verify_text)
+        self.assertIn("VERIFY_MEETING_SNAPSHOT_TIMEOUT", verify_text)
+        self.assertIn("include_screenshot=False", verify_text)
+        self.assertIn("URL_SCHEME_PROBE_TIMEOUT_MS = 2000", url_scheme_text)
+        self.assertIn("URL_SCHEME_START_TIMEOUT_MS = 3000", url_scheme_text)
+        self.assertIn("URL_SCHEME_LAUNCH_TIMEOUT", url_scheme_text)
+        self.assertIn("meeting_url_diagnostics", url_scheme_text)
+        self.assertIn("scheme_code_is_placeholder", url_scheme_text)
+        self.assertIn("URL_SCHEME_INVALID_MEETING_CODE", url_scheme_text)
 
     def test_unsupported_target_uses_phase6_current_copy(self) -> None:
         text = (AGENT_DIR / "skills" / "unsupported_target_skill.py").read_text(encoding="utf-8")

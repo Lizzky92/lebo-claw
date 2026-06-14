@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 
 from skills.context import SkillContext
 from tools.desktop.desktop_snapshot import desktop_snapshot
@@ -68,6 +68,19 @@ WINDOW_CHROME_NAME_TOKENS = ("最小化", "最大化", "还原", "关闭", "mini
 WINDOW_CHROME_CONTROL_TYPES = {"Button", "TitleBar", "MenuBar", "Window"}
 INTERACTABLE_CONTROL_TYPES = {"Button", "ListItem", "Pane", "MenuItem", "TabItem"}
 
+PHASE6_AUTOMATION_POLICY = "phase6_deterministic_skill_no_local_planner"
+DESKTOP_LIST_WINDOWS_TIMEOUT_MS = 3000
+DESKTOP_LAUNCH_APP_TIMEOUT_MS = 5000
+DESKTOP_ACTIVATE_WINDOW_TIMEOUT_MS = 3000
+DESKTOP_WAIT_WINDOW_POLL_TIMEOUT_MS = 3000
+DESKTOP_SNAPSHOT_TIMEOUT_MS = 5000
+MEETING_READY_DEFAULT_TIMEOUT_MS = 15000
+MEETING_WINDOW_LOADING_TOKENS = (
+    "qapplication.wemeet://page/loading",
+    "page/loading",
+    "loading",
+)
+
 
 def extract_meeting_code(text: str | None) -> str | None:
     raw = text or ""
@@ -110,46 +123,107 @@ def sanitize_display_name(name: str | None) -> str | None:
     return text if re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .\-()（）]{1,50}", text) else None
 
 
-async def ensure_tencent_meeting_ready(timeout_ms: int = 15000) -> ToolResult:
-    listed = desktop_list_windows()
+async def ensure_tencent_meeting_ready(
+    timeout_ms: int = 15000,
+    exclude_window_handles: set[int] | None = None,
+    launch_if_missing: bool = True,
+) -> ToolResult:
+    listed = await list_desktop_windows_with_backend_fallback(
+        timeout_internal_code="DESKTOP_LIST_WINDOWS_TIMEOUT",
+        timeout_message="枚举桌面窗口超时",
+        timeout_detail="desktop_list_windows 超过 Phase 6 局部超时预算",
+        timeout_suggestion="请确认 Windows 桌面会话可交互；云端应展示最后 observation 并允许用户重试或人工处理",
+    )
     if listed.status != "success":
         return listed
-    window = find_meeting_window(listed.data)
+    window = find_meeting_window(listed.data, exclude_window_handles=exclude_window_handles)
     if not window:
-        launch = desktop_launch_app("tencent_meeting")
+        if not launch_if_missing:
+            return ToolResult(
+                "failed",
+                "未找到可替代的腾讯会议窗口",
+                data={"excluded_window_handles": sorted(exclude_window_handles or set())},
+                error={
+                    "code": "WINDOW_NOT_FOUND",
+                    "internal_code": "TENCENT_MEETING_ALTERNATIVE_WINDOW_NOT_FOUND",
+                    "detail": "重新枚举腾讯会议窗口时排除异常壳窗口后，没有找到其他候选窗口",
+                    "suggestion": "继续使用当前 observation 进入受控降级或人工确认",
+                },
+            )
+        launch = await run_desktop_tool_with_timeout(
+            "desktop_launch_app",
+            desktop_launch_app,
+            "tencent_meeting",
+            timeout_ms=DESKTOP_LAUNCH_APP_TIMEOUT_MS,
+            timeout_internal_code="TENCENT_MEETING_LAUNCH_TIMEOUT",
+            timeout_message="启动腾讯会议超时",
+            timeout_detail="desktop_launch_app('tencent_meeting') 超过 Phase 6 局部超时预算",
+            timeout_suggestion="请确认腾讯会议已安装且当前用户会话可启动；不要继续自动重试，应请求人工确认或失败",
+            skip_existing_check=True,
+        )
         if launch.status != "success":
             return launch
-        waited = await wait_for_meeting_window(timeout_ms=timeout_ms)
+        waited = await wait_for_meeting_window(timeout_ms=timeout_ms, exclude_window_handles=exclude_window_handles)
         if waited.status != "success":
             return waited
         window = waited.data.get("window")
     handle = window.get("handle") if window else None
-    activated = desktop_activate_window(window_handle=handle)
+    activated = await run_desktop_tool_with_timeout(
+        "desktop_activate_window",
+        desktop_activate_window,
+        timeout_ms=DESKTOP_ACTIVATE_WINDOW_TIMEOUT_MS,
+        timeout_internal_code="TENCENT_MEETING_ACTIVATE_TIMEOUT",
+        timeout_message="激活腾讯会议窗口超时",
+        timeout_detail="desktop_activate_window 超过 Phase 6 局部超时预算",
+        timeout_suggestion="请确认目标窗口未被系统权限或弹窗遮挡",
+        window_handle=handle,
+    )
     if activated.status != "success":
         return activated
     return ToolResult(
         "success",
         f"已准备腾讯会议窗口：{window.get('title') if window else ''}",
-        data={"window": window, "window_title": (window or {}).get("title"), "window_handle": handle},
+        data={
+            "window": window,
+            "window_title": (window or {}).get("title"),
+            "window_handle": handle,
+            "window_selection": (window or {}).get("selection"),
+        },
     )
 
 
-async def wait_for_meeting_window(timeout_ms: int = 15000) -> ToolResult:
+async def wait_for_meeting_window(timeout_ms: int = 15000, exclude_window_handles: set[int] | None = None) -> ToolResult:
     start = time.perf_counter()
+    timeout_ms = min(max(timeout_ms, 1000), MEETING_READY_DEFAULT_TIMEOUT_MS)
     deadline = start + timeout_ms / 1000
     attempts = 0
     while time.perf_counter() < deadline:
         attempts += 1
-        listed = desktop_list_windows()
+        listed = await list_desktop_windows_with_backend_fallback(
+            timeout_ms=DESKTOP_WAIT_WINDOW_POLL_TIMEOUT_MS,
+            timeout_internal_code="DESKTOP_LIST_WINDOWS_TIMEOUT",
+            timeout_message="等待腾讯会议窗口时枚举桌面窗口超时",
+            timeout_detail="等待腾讯会议窗口期间 desktop_list_windows 单次轮询超过局部预算",
+            timeout_suggestion="请确认 Windows UIAutomation 可用；不要无限重试",
+        )
         if listed.status == "success":
-            window = find_meeting_window(listed.data)
+            window = find_meeting_window(listed.data, exclude_window_handles=exclude_window_handles)
             if window:
                 return ToolResult(
                     "success",
                     f"已发现腾讯会议窗口：{window.get('title')}",
-                    data={"window": window, "window_title": window.get("title"), "window_handle": window.get("handle"), "attempts": attempts},
+                    data={
+                        "window": window,
+                        "window_title": window.get("title"),
+                        "window_handle": window.get("handle"),
+                        "window_selection": window.get("selection"),
+                        "attempts": attempts,
+                    },
                     duration_ms=int((time.perf_counter() - start) * 1000),
                 )
+        else:
+            listed.duration_ms = int((time.perf_counter() - start) * 1000)
+            return listed
         await asyncio.sleep(0.5)
     return ToolResult(
         "timeout",
@@ -165,20 +239,241 @@ async def wait_for_meeting_window(timeout_ms: int = 15000) -> ToolResult:
     )
 
 
-def find_meeting_window(data: dict[str, Any]) -> dict[str, Any] | None:
-    for window in data.get("windows") or []:
+async def list_desktop_windows_with_backend_fallback(
+    *,
+    timeout_ms: int = DESKTOP_LIST_WINDOWS_TIMEOUT_MS,
+    timeout_internal_code: str = "DESKTOP_LIST_WINDOWS_TIMEOUT",
+    timeout_message: str = "枚举桌面窗口超时",
+    timeout_detail: str = "desktop_list_windows 超过 Phase 6 局部超时预算",
+    timeout_suggestion: str = "请确认 Windows 桌面会话可交互；云端应展示最后 observation 并允许用户重试或人工处理",
+) -> ToolResult:
+    first = await run_desktop_tool_with_timeout(
+        "desktop_list_windows",
+        desktop_list_windows,
+        timeout_ms=timeout_ms,
+        timeout_internal_code=timeout_internal_code,
+        timeout_message=timeout_message,
+        timeout_detail=timeout_detail,
+        timeout_suggestion=timeout_suggestion,
+        backend="uia",
+    )
+    if first.status == "success":
+        return first
+
+    fallback = await run_desktop_tool_with_timeout(
+        "desktop_list_windows_win32",
+        desktop_list_windows,
+        timeout_ms=timeout_ms,
+        timeout_internal_code="DESKTOP_LIST_WINDOWS_WIN32_TIMEOUT",
+        timeout_message="Win32 枚举桌面窗口超时",
+        timeout_detail="UIA 枚举窗口失败或超时后，Win32 backend 兜底仍超过 Phase 6 局部预算",
+        timeout_suggestion="请确认 Windows 桌面会话可交互；如用户已确认完成，应按未验证完成收口，不要继续无限重试",
+        backend="win32",
+    )
+    fallback.data.setdefault("window_list_fallback", _window_list_fallback_summary(first, fallback, "win32"))
+    if fallback.status == "success":
+        return fallback
+
+    first.data.setdefault("window_list_fallback", _window_list_fallback_summary(first, fallback, "win32"))
+    return first
+
+
+def _window_list_fallback_summary(first: ToolResult, fallback: ToolResult, fallback_backend: str) -> dict[str, Any]:
+    return {
+        "attempted": True,
+        "from": "uia",
+        "to": fallback_backend,
+        "first_status": first.status,
+        "first_error": first.error,
+        "fallback_status": fallback.status,
+        "fallback_error": fallback.error,
+    }
+
+
+async def run_desktop_tool_with_timeout(
+    tool_name: str,
+    func: Callable[..., ToolResult],
+    *args: Any,
+    timeout_ms: int,
+    timeout_code: str = "TIMEOUT",
+    timeout_internal_code: str | None = None,
+    timeout_message: str | None = None,
+    timeout_detail: str | None = None,
+    timeout_suggestion: str | None = None,
+    **kwargs: Any,
+) -> ToolResult:
+    start = time.perf_counter()
+    try:
+        result = await asyncio.wait_for(asyncio.to_thread(func, *args, **kwargs), timeout=max(timeout_ms, 1) / 1000)
+    except asyncio.TimeoutError:
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        return ToolResult(
+            "timeout",
+            timeout_message or f"{tool_name} 执行超时",
+            data={
+                "desktop_tool_runtime": {
+                    "tool_name": tool_name,
+                    "timeout_ms": timeout_ms,
+                    "duration_ms": duration_ms,
+                    "timed_out": True,
+                    "background_thread_may_continue": True,
+                    "automation_policy": PHASE6_AUTOMATION_POLICY,
+                }
+            },
+            error={
+                "code": timeout_code,
+                "internal_code": timeout_internal_code or f"{tool_name.upper()}_TIMEOUT",
+                "detail": timeout_detail or f"{tool_name} exceeded {timeout_ms}ms local timeout",
+                "suggestion": timeout_suggestion or "请停止自动重试，向用户展示当前状态并请求人工确认或重新发起任务",
+            },
+            duration_ms=duration_ms,
+        )
+    except Exception as exc:
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        return ToolResult(
+            "failed",
+            f"{tool_name} 执行异常",
+            data={
+                "desktop_tool_runtime": {
+                    "tool_name": tool_name,
+                    "timeout_ms": timeout_ms,
+                    "duration_ms": duration_ms,
+                    "timed_out": False,
+                    "automation_policy": PHASE6_AUTOMATION_POLICY,
+                }
+            },
+            error={
+                "code": "DESKTOP_TOOL_ERROR",
+                "internal_code": f"{tool_name.upper()}_ERROR",
+                "detail": repr(exc),
+                "suggestion": "请查看 Agent 日志并保留结构化 observation 供云端恢复策略判断",
+            },
+            duration_ms=duration_ms,
+        )
+
+    duration_ms = int((time.perf_counter() - start) * 1000)
+    result.duration_ms = result.duration_ms or duration_ms
+    runtime = {
+        "tool_name": tool_name,
+        "timeout_ms": timeout_ms,
+        "duration_ms": duration_ms,
+        "timed_out": False,
+        "automation_policy": PHASE6_AUTOMATION_POLICY,
+    }
+    if isinstance(result.data, dict):
+        result.data.setdefault("desktop_tool_runtime", runtime)
+    return result
+
+
+def find_meeting_window(data: dict[str, Any], exclude_window_handles: set[int] | None = None) -> dict[str, Any] | None:
+    candidates = []
+    excluded = {int(handle) for handle in (exclude_window_handles or set()) if handle}
+    for index, window in enumerate(data.get("windows") or []):
+        handle = _window_handle(window)
+        if handle in excluded:
+            continue
         title = str(window.get("title") or "")
-        if any(keyword.lower() in title.lower() for keyword in TENCENT_MEETING_WINDOW_TITLE_KEYWORDS):
-            return window
-    return None
+        if not any(keyword.lower() in title.lower() for keyword in TENCENT_MEETING_WINDOW_TITLE_KEYWORDS):
+            continue
+        score, reasons = _meeting_window_score(window)
+        candidates.append((score, index, window, reasons))
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    selected_score, _, selected, selected_reasons = candidates[0]
+    result = dict(selected)
+    result["selection"] = {
+        "score": selected_score,
+        "reasons": selected_reasons,
+        "alternatives": [
+            {
+                "handle": _window_handle(window),
+                "title": window.get("title"),
+                "score": score,
+                "reasons": reasons,
+            }
+            for score, _, window, reasons in candidates[1:4]
+        ],
+        "excluded_handles": sorted(excluded),
+    }
+    return result
+
+
+def _window_handle(window: dict[str, Any]) -> int | None:
+    try:
+        value = int(window.get("handle") or 0)
+    except Exception:
+        return None
+    return value or None
+
+
+def _window_area(window: dict[str, Any]) -> int:
+    box = window.get("bounding_box") or {}
+    try:
+        width = int(box.get("w") or 0)
+        height = int(box.get("h") or 0)
+    except Exception:
+        return 0
+    return max(width, 0) * max(height, 0)
+
+
+def _meeting_window_score(window: dict[str, Any]) -> tuple[int, list[str]]:
+    title = str(window.get("title") or "")
+    title_lower = title.lower()
+    class_name = str(window.get("class_name") or "").lower()
+    joined_text = " ".join(str(window.get(key) or "") for key in ("title", "class_name", "auto_id", "value")).lower()
+    area = _window_area(window)
+    score = 0
+    reasons: list[str] = []
+
+    if any(keyword.lower() == title_lower for keyword in TENCENT_MEETING_WINDOW_TITLE_KEYWORDS):
+        score += 20
+        reasons.append("title_exact")
+    else:
+        score += 10
+        reasons.append("title_contains")
+    if window.get("visible") is True:
+        score += 25
+        reasons.append("visible")
+    elif window.get("visible") is False:
+        score -= 30
+        reasons.append("not_visible")
+    if window.get("enabled") is True:
+        score += 10
+        reasons.append("enabled")
+    elif window.get("enabled") is False:
+        score -= 15
+        reasons.append("disabled")
+    if area >= 300_000:
+        score += 35
+        reasons.append("large_window")
+    elif area >= 50_000:
+        score += 20
+        reasons.append("normal_window")
+    elif area == 0:
+        score -= 60
+        reasons.append("zero_area")
+    else:
+        score -= 20
+        reasons.append("tiny_window")
+    if any(token in joined_text for token in MEETING_WINDOW_LOADING_TOKENS):
+        score -= 80
+        reasons.append("loading_surface")
+    if "tool" in class_name or "popup" in class_name:
+        score -= 10
+        reasons.append("secondary_window_hint")
+    return score, reasons
 
 
 async def snapshot_tencent_meeting(window_handle: int | None, include_screenshot: bool = True) -> ToolResult:
-    snapshot = await _snapshot_meeting_pass(window_handle, include_screenshot=include_screenshot)
+    active_window_handle = window_handle
+    snapshot = await _snapshot_meeting_pass(active_window_handle, include_screenshot=include_screenshot)
     if _is_window_handle_invalid(snapshot):
         reacquired = await ensure_tencent_meeting_ready(timeout_ms=10000)
         if reacquired.status == "success":
             new_handle = reacquired.data.get("window_handle")
+            active_window_handle = new_handle
             retry = await _snapshot_meeting_pass(new_handle, include_screenshot=include_screenshot)
             retry_desktop = retry.data.setdefault("desktop", {})
             retry_desktop["window_reacquire"] = {
@@ -190,9 +485,10 @@ async def snapshot_tencent_meeting(window_handle: int | None, include_screenshot
             }
             if retry.status == "success":
                 retry_desktop["summary"] = build_summary(retry_desktop)
-                return retry
-            snapshot_desktop = snapshot.data.setdefault("desktop", {})
-            snapshot_desktop["window_reacquire"] = retry_desktop["window_reacquire"]
+                snapshot = retry
+            else:
+                snapshot_desktop = snapshot.data.setdefault("desktop", {})
+                snapshot_desktop["window_reacquire"] = retry_desktop["window_reacquire"]
         else:
             snapshot_desktop = snapshot.data.setdefault("desktop", {})
             snapshot_desktop["window_reacquire"] = {
@@ -208,7 +504,7 @@ async def snapshot_tencent_meeting(window_handle: int | None, include_screenshot
         first_screenshot_chars = _screenshot_thumbnail_chars(snapshot)
         retry_reason = _snapshot_retry_reason(snapshot)
         await asyncio.sleep(2)
-        retry = await _snapshot_meeting_pass(window_handle, include_screenshot=include_screenshot)
+        retry = await _snapshot_meeting_pass(active_window_handle, include_screenshot=include_screenshot)
         if retry.status == "success":
             retry_desktop = retry.data.setdefault("desktop", {})
             used_retry_snapshot = _retry_snapshot_exposes_meeting_surface(retry_desktop) or (
@@ -228,6 +524,14 @@ async def snapshot_tencent_meeting(window_handle: int | None, include_screenshot
             snapshot_desktop = snapshot.data.setdefault("desktop", {})
             snapshot_desktop["snapshot_retry"] = retry_desktop["snapshot_retry"]
             snapshot_desktop["summary"] = build_summary(snapshot_desktop)
+    if _should_try_alternative_window(snapshot):
+        alternative = await _try_alternative_meeting_window(active_window_handle, include_screenshot=include_screenshot)
+        if alternative is not None:
+            if alternative.status == "success" and not _should_try_alternative_window(alternative):
+                return alternative
+            snapshot_desktop = snapshot.data.setdefault("desktop", {})
+            snapshot_desktop["window_reacquire"] = (alternative.data.get("desktop") or {}).get("window_reacquire")
+            snapshot_desktop["summary"] = build_summary(snapshot_desktop)
     return snapshot
 
 
@@ -241,9 +545,64 @@ def _is_window_handle_invalid(snapshot: ToolResult) -> bool:
     return bool(snapshot.error and snapshot.error.get("code") == "WINDOW_HANDLE_INVALID")
 
 
+def _should_try_alternative_window(snapshot: ToolResult) -> bool:
+    return snapshot.status == "success" and (
+        _should_retry_initial_qt_surface(snapshot) or _has_abnormal_screenshot_thumbnail(snapshot)
+    )
+
+
+async def _try_alternative_meeting_window(window_handle: int | None, include_screenshot: bool = True) -> ToolResult | None:
+    if not window_handle:
+        return None
+    reacquired = await ensure_tencent_meeting_ready(
+        timeout_ms=8000,
+        exclude_window_handles={int(window_handle)},
+        launch_if_missing=False,
+    )
+    if reacquired.status != "success":
+        return ToolResult(
+            "failed",
+            "未找到可替代的腾讯会议窗口",
+            data={
+                "desktop": {
+                    "window_reacquire": {
+                        "attempted": True,
+                        "reason": "ABNORMAL_SHELL_WINDOW",
+                        "old_window_handle": window_handle,
+                        "status": reacquired.status,
+                        "error": reacquired.error,
+                    }
+                }
+            },
+            error=reacquired.error,
+        )
+    new_handle = reacquired.data.get("window_handle")
+    if not new_handle or int(new_handle) == int(window_handle):
+        return None
+    retry = await _snapshot_meeting_pass(new_handle, include_screenshot=include_screenshot)
+    retry_desktop = retry.data.setdefault("desktop", {})
+    retry_desktop["window_reacquire"] = {
+        "attempted": True,
+        "reason": "ABNORMAL_SHELL_WINDOW",
+        "old_window_handle": window_handle,
+        "new_window_handle": new_handle,
+        "status": retry.status,
+        "window_selection": reacquired.data.get("window_selection"),
+    }
+    if retry.status == "success":
+        retry_desktop["summary"] = build_summary(retry_desktop)
+    return retry
+
+
 async def _snapshot_meeting_pass(window_handle: int | None, include_screenshot: bool = True) -> ToolResult:
-    snapshot = await asyncio.to_thread(
+    snapshot = await run_desktop_tool_with_timeout(
+        "desktop_snapshot",
         desktop_snapshot,
+        timeout_ms=DESKTOP_SNAPSHOT_TIMEOUT_MS,
+        timeout_internal_code="TENCENT_MEETING_SNAPSHOT_TIMEOUT",
+        timeout_message="腾讯会议窗口 snapshot 超时",
+        timeout_detail="desktop_snapshot 超过 Phase 6 局部超时预算",
+        timeout_suggestion="请向用户展示当前窗口状态；如控件树不可用，应进入人工确认或手动完成验证",
         window_handle=window_handle,
         include_screenshot=include_screenshot,
         backend="uia",
@@ -252,8 +611,14 @@ async def _snapshot_meeting_pass(window_handle: int | None, include_screenshot: 
     if snapshot.status == "success":
         desktop = snapshot.data.get("desktop") or {}
         if desktop.get("summary", {}).get("business_controls_not_exposed"):
-            fallback = await asyncio.to_thread(
+            fallback = await run_desktop_tool_with_timeout(
+                "desktop_snapshot_win32",
                 desktop_snapshot,
+                timeout_ms=DESKTOP_SNAPSHOT_TIMEOUT_MS,
+                timeout_internal_code="TENCENT_MEETING_WIN32_SNAPSHOT_TIMEOUT",
+                timeout_message="腾讯会议 Win32 snapshot 超时",
+                timeout_detail="UIA 控件未暴露后，Win32 fallback snapshot 超过 Phase 6 局部超时预算",
+                timeout_suggestion="请进入人工确认；Phase 6 不使用截图/OCR/坐标作为主流程定位",
                 window_handle=window_handle,
                 include_screenshot=include_screenshot,
                 backend="win32",
@@ -284,6 +649,8 @@ def enrich_meeting_snapshot(result: ToolResult) -> ToolResult:
 
 def detect_current_meeting_page(desktop: dict[str, Any]) -> str:
     text = _desktop_text(desktop)
+    if any(token in text for token in MEETING_WINDOW_LOADING_TOKENS):
+        return "loading"
     if "qapplication.wemeet://page/home" in text:
         return "home"
     if "qapplication.wemeet://page/join" in text or "meeting/join" in text:
@@ -597,12 +964,11 @@ def _should_retry_initial_qt_surface(snapshot: ToolResult) -> bool:
 def _retry_snapshot_exposes_meeting_surface(desktop: dict[str, Any]) -> bool:
     controls = desktop.get("controls") or []
     summary = desktop.get("summary") or {}
-    text = _desktop_text(desktop)
+    current_page = desktop.get("current_page") or summary.get("current_page") or detect_current_meeting_page(desktop)
     return (
         len(controls) > 1
         or int(desktop.get("ref_count") or len(controls)) > 1
-        or (desktop.get("backend") == "uia" and "qapplication.wemeet://page/" in text)
-        or (desktop.get("current_page") or summary.get("current_page")) == "home"
+        or current_page in {"home", "join", "quick", "pre_meeting", "in_meeting"}
         or bool(desktop.get("meeting_candidates"))
     )
 
