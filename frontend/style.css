@@ -245,6 +245,29 @@ button:disabled {
   color: #78350f;
 }
 
+.input-card {
+  display: grid;
+  gap: 10px;
+  border: 1px solid #93c5fd;
+  border-radius: 8px;
+  padding: 10px;
+  background: #eff6ff;
+  color: var(--blue-strong);
+}
+
+.input-card-form {
+  display: grid;
+  gap: 8px;
+}
+
+.input-card input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 11px;
+  font: inherit;
+}
+
 .human-actions {
   display: flex;
   flex-wrap: wrap;

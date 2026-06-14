@@ -879,7 +879,8 @@ async def build_manual_completion_required(
     observation["active_window_title"] = desktop.get("window_title")
     await ctx.reporter.websocket_client.send_json(
         {
-            "type": "manual_completion_required",
+            "type": "human_confirmation_required",
+            "mode": "manual_completion_required",
             "task_id": ctx.task_id,
             "skill_name": ctx.skill_name,
             "reason": reason,

@@ -3,6 +3,8 @@ __pycache__/
 .env
 .env.*
 *.log
+task_events.jsonl
+tmp-test-events.jsonl
 .DS_Store
 *secret*
 *secrets*

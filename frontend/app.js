@@ -73,6 +73,10 @@ function appendTimeline(message, kind = 'info', details = {}) {
     content.appendChild(buildHumanConfirmationCard(details.humanConfirmation));
   }
 
+  if (details.askUserInput) {
+    content.appendChild(buildAskUserInputCard(details.askUserInput));
+  }
+
   if (details.observation) {
     const browserSummary = buildBrowserSummary(details.observation);
     if (browserSummary) {
@@ -108,7 +112,7 @@ function appendTimeline(message, kind = 'info', details = {}) {
 }
 
 function buildHumanConfirmationCard(message) {
-  const isManualCompletion = message.type === 'manual_completion_required';
+  const isManualCompletion = message.type === 'manual_completion_required' || message.mode === 'manual_completion_required';
   const card = document.createElement('div');
   card.className = 'human-card';
 
@@ -169,11 +173,64 @@ function buildHumanConfirmationCard(message) {
   (message.options || []).forEach((option) => {
     const button = document.createElement('button');
     button.type = 'button';
-    button.textContent = option.label || option.id;
-    button.addEventListener('click', () => sendHumanResponse(message.task_id, option.id, card));
+    const optionId = typeof option === 'string' ? option : option.id;
+    button.textContent = typeof option === 'string' ? option : (option.label || option.id);
+    button.addEventListener('click', () => sendHumanResponse(message.task_id, optionId, card));
     actions.appendChild(button);
   });
   card.appendChild(actions);
+  return card;
+}
+
+function buildAskUserInputCard(message) {
+  const schema = message.input_schema || {};
+  const card = document.createElement('div');
+  card.className = 'input-card';
+
+  const title = document.createElement('strong');
+  title.textContent = '需要补充信息';
+  card.appendChild(title);
+
+  const body = document.createElement('div');
+  body.className = 'human-body';
+  body.textContent = userVisibleText(message.message || '请补充必要信息后继续。');
+  card.appendChild(body);
+
+  const form = document.createElement('form');
+  form.className = 'input-card-form';
+
+  const label = document.createElement('label');
+  label.textContent = schema.label || schema.field || '补充信息';
+  form.appendChild(label);
+
+  const input = document.createElement('input');
+  input.type = schema.type === 'digits' ? 'text' : 'text';
+  input.inputMode = schema.type === 'digits' ? 'numeric' : 'text';
+  input.placeholder = schema.placeholder || '';
+  input.minLength = schema.min_length || 0;
+  input.maxLength = schema.max_length || 80;
+  input.required = Boolean(schema.required);
+  form.appendChild(input);
+
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.textContent = '提交并继续';
+  form.appendChild(submit);
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (card.dataset.submitted === 'true') {
+      return;
+    }
+    const value = input.value.trim();
+    if (schema.type === 'digits' && !/^\d{4,15}$/.test(value)) {
+      statusBox.textContent = '会议码必须是 4-15 位数字';
+      return;
+    }
+    await sendUserInputProvided(message.task_id, schema.field, value, card);
+  });
+
+  card.appendChild(form);
   return card;
 }
 
@@ -196,8 +253,8 @@ async function sendHumanResponse(taskId, selectedOption, card) {
       body: JSON.stringify({
         task_id: taskId,
         selected_option: selectedOption,
-        resume_policy: selectedOption === 'continue' ? 'from_resume_point' : 'cancel',
-        user_note: selectedOption === 'continue' ? '已在电脑端处理' : '用户取消任务',
+        resume_policy: selectedOption === 'cancel' ? 'cancel' : 'from_resume_point',
+        user_note: selectedOption === 'cancel' ? '用户取消任务' : '已在电脑端处理',
       }),
     });
     const body = await response.json();
@@ -223,6 +280,41 @@ async function sendHumanResponse(taskId, selectedOption, card) {
       });
     }
     statusBox.textContent = '人工确认发送失败';
+    appendTimeline(statusBox.textContent, 'failed');
+  }
+}
+
+async function sendUserInputProvided(taskId, field, value, card) {
+  try {
+    card.dataset.submitted = 'true';
+    card.querySelectorAll('button, input').forEach((control) => {
+      control.disabled = true;
+    });
+    const response = await fetch('/api/user_input_provided', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: taskId, field, value }),
+    });
+    const body = await response.json();
+    statusBox.textContent = userVisibleText(body.message || '补充信息已提交');
+    appendTimeline(statusBox.textContent, response.ok ? 'success' : 'failed', {
+      errorCode: body.error?.code,
+    });
+    if (response.ok) {
+      agentBusy = true;
+      updateSendButton();
+    } else {
+      card.dataset.submitted = 'false';
+      card.querySelectorAll('button, input').forEach((control) => {
+        control.disabled = false;
+      });
+    }
+  } catch (error) {
+    card.dataset.submitted = 'false';
+    card.querySelectorAll('button, input').forEach((control) => {
+      control.disabled = false;
+    });
+    statusBox.textContent = '补充信息提交失败';
     appendTimeline(statusBox.textContent, 'failed');
   }
 }
@@ -463,6 +555,18 @@ function connectMobileSocket() {
       return;
     }
 
+    if (message.type === 'ask_user_for_input') {
+      agentBusy = false;
+      updateSendButton();
+      statusBox.textContent = userVisibleText(message.message || '需要补充信息');
+      appendTimeline(statusBox.textContent, 'warning', {
+        status: 'WAITING_USER_INPUT',
+        timestamp: message.created_at ? message.created_at * 1000 : Date.now(),
+        askUserInput: message,
+      });
+      return;
+    }
+
     if (message.type === 'circuit_breaker') {
       agentBusy = true;
       updateSendButton();
@@ -555,8 +659,11 @@ taskForm.addEventListener('submit', async (event) => {
     }
 
     agentBusy = true;
+    if (body.status === 'WAITING_USER_INPUT') {
+      agentBusy = false;
+    }
     updateSendButton();
-    statusBox.textContent = '任务已创建，等待 Windows Agent 执行';
+    statusBox.textContent = body.status === 'WAITING_USER_INPUT' ? '任务已创建，等待补充信息' : '任务已创建，等待 Windows Agent 执行';
     appendTimeline(userVisibleText(body.message || '任务已创建，已下发给 Windows Agent'), 'success');
     if (body.skill_name) {
       appendTimeline(`后端已选择 ${body.skill_name}`, 'info', {

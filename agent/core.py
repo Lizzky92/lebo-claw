@@ -46,6 +46,8 @@ class AgentCore:
         self.status = "idle"
         self.current_task_id: str | None = None
         self._human_response_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._active_call_ids: set[str] = set()
+        self._processed_call_results: dict[str, dict[str, Any]] = {}
         self.capabilities = {
             "skills": list_skill_names(),
             "tools": [
@@ -116,6 +118,35 @@ class AgentCore:
         if waiter is not None and not waiter.done():
             waiter.cancel()
 
+    def begin_call(self, call_id: str | None) -> tuple[bool, dict[str, Any] | None]:
+        if not call_id:
+            return True, None
+        if call_id in self._processed_call_results:
+            return False, self._processed_call_results[call_id]
+        if call_id in self._active_call_ids:
+            return False, {
+                "type": "command_ack",
+                "call_id": call_id,
+                "status": "running",
+                "message": "call_id 正在执行，已忽略重复 command",
+            }
+        self._active_call_ids.add(call_id)
+        return True, None
+
+    def finish_call(self, call_id: str | None, result: dict[str, Any] | None = None) -> None:
+        if not call_id:
+            return
+        self._active_call_ids.discard(call_id)
+        if result is not None:
+            self._processed_call_results[call_id] = result
+
+    def handle_cancel_task(self, message: dict[str, Any]) -> bool:
+        task_id = message.get("task_id")
+        if not task_id:
+            return False
+        self.release_task(task_id)
+        return True
+
     async def wait_for_human_response(self, task_id: str, timeout_seconds: float = 300) -> dict[str, Any] | None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -177,6 +208,7 @@ class AgentCore:
     ) -> None:
         skill_name = message.get("skill_name") or ""
         task_id = message.get("task_id")
+        call_id = message.get("call_id")
         params = message.get("params") or {}
 
         if not task_id:
@@ -249,6 +281,18 @@ class AgentCore:
                 total_steps=0,
             )
         finally:
+            self.finish_call(
+                call_id,
+                {
+                    "type": "command_ack",
+                    "task_id": task_id,
+                    "call_id": call_id,
+                    "status": "completed",
+                    "message": "skill_call 已处理，重复 call_id 不会重新执行",
+                }
+                if call_id
+                else None,
+            )
             self.release_task(task_id)
 
     async def execute_reserved_tool_call(
@@ -306,15 +350,15 @@ class AgentCore:
                         "suggestion": "请查看 Agent 日志并检查 Tool 实现",
                     },
                 }
-        await websocket_client.send_json(
-            {
-                "type": "tool_result",
-                "task_id": task_id,
-                "call_id": call_id,
-                "tool_name": tool_name,
-                **result,
-                "timestamp": int(time.time() * 1000),
-                "total_duration_ms": reporter.get_total_duration_ms(),
-            }
-        )
+        payload = {
+            "type": "tool_result",
+            "task_id": task_id,
+            "call_id": call_id,
+            "tool_name": tool_name,
+            **result,
+            "timestamp": int(time.time() * 1000),
+            "total_duration_ms": reporter.get_total_duration_ms(),
+        }
+        await websocket_client.send_json(payload)
+        self.finish_call(call_id, payload)
         self.release_task(task_id)
